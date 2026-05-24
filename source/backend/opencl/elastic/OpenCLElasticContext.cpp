@@ -115,6 +115,23 @@ BlockIdx OpenCLElasticContext::register_weight(
     return idx;
 }
 
+MNN::Elastic::BlockIdx OpenCLElasticContext::register_weight_with_recipe(
+    const std::string& tensor_name,
+    const void* host_ptr,
+    std::size_t bytes,
+    ReloadRecipe recipe) {
+    // Build the initial handle by running the recipe once. The alloc helper
+    // checks the pool first (will miss on init, but lets recipe code stay
+    // identical between init and reload paths) and falls back to a fresh
+    // OpenCL allocation on miss.
+    auto alloc_fn = [this](std::size_t b) -> void* {
+        if (void* p = mBackend.pool().acquire(b)) return p;
+        return opencl_alloc(b);
+    };
+    ElasticBufferHandle h = recipe(host_ptr, bytes, alloc_fn);
+    return register_weight(tensor_name, host_ptr, bytes, h, std::move(recipe));
+}
+
 void OpenCLElasticContext::finalize_registration() {
     if (mFinalized) return;
     mFinalized = true;

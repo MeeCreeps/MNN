@@ -52,6 +52,20 @@ struct ConvBufResource {
     int mNumQuantBit = 0;
     int mAlignK = 1;
     int mAlignN = 1;
+#ifdef MNN_USE_ELASTIC
+    // Elastic registration index for the kernel buffer. -1 means not
+    // registered (default / non-LowMemory paths). Stored on the resource
+    // rather than the Execution so that onClone-created Executions share
+    // the same registration — registering twice would double-count bytes
+    // in WBM and create two recipes pointing at the same weight.
+    int mElasticIdx = -1;
+    // Logical (host-side) bytes of the quantised weight, captured at
+    // registration so the recipe knows how much to memcpy on reload without
+    // recomputing from per-tensor geometry.
+    std::size_t mElasticHostBytes = 0;
+    // Device-side bytes of mKernelBuffer (post-SOA convert).
+    std::size_t mElasticKBufBytes = 0;
+#endif
 };
 
 class ConvBufCommonExecution {

@@ -74,6 +74,22 @@ public:
         const MNN::Elastic::ElasticBufferHandle& initial_handle,
         ReloadRecipe recipe);
 
+    // Convenience overload: the caller doesn't have an initial handle yet;
+    // we construct it by running the recipe once. Useful when the existing
+    // MNN load path created a shared_ptr<cl::Buffer> with a default deleter
+    // that would double-free if we tried to transfer ownership to elastic.
+    // Pattern at the call-site:
+    //   mResource->mKernelBuffer.reset();       // free original
+    //   auto idx = ctx->register_weight_with_recipe(name, hp, bytes, recipe);
+    //   mResource->mElasticIdx = idx;
+    // Cost: one extra convert-kernel dispatch per registered weight at init
+    // time. Acceptable for ~100ms total across a typical LLM.
+    MNN::Elastic::BlockIdx register_weight_with_recipe(
+        const std::string& tensor_name,
+        const void* host_ptr,
+        std::size_t bytes,
+        ReloadRecipe recipe);
+
     // Call once after all weights are registered (e.g. at end of Session
     // setup). Sizes pool cap to max-unpinned and finalises target_bytes.
     void finalize_registration();

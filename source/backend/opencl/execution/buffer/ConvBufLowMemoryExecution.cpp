@@ -6,6 +6,11 @@
 #ifdef MNN_LOW_MEMORY
 #ifndef MNN_OPENCL_BUFFER_CLOSED
 #include "ConvBufLowMemoryExecution.hpp"
+#ifdef MNN_USE_ELASTIC
+#include "backend/opencl/elastic/OpenCLElasticContext.hpp"
+#include "backend/opencl/core/runtime/OpenCLRuntime.hpp"
+#include <cstring>
+#endif
 // #define LOG_VERBOSE
 namespace MNN {
 namespace OpenCL {
@@ -294,6 +299,124 @@ void ConvBufLowMemoryExecution::set1x1WeightLowMemory() {
             }
         }
         convertToQuantWeight1x1Buffer(filterBufferCL);
+#ifdef MNN_USE_ELASTIC
+        // Hook A (spec §5): register the just-uploaded INT4 quantised kernel
+        // buffer with the elastic context so it can be evicted/reloaded under
+        // tight budget. Only the buffer path (not mUseImage) and the
+        // non-cachedMmap branch are wired in Stage 3 — the image and mmap-cached
+        // paths follow the same pattern but their device-side handle shape
+        // differs, so they're left as a follow-up (will trigger no-op Hook B).
+        do {
+            if (mResource->mUseImage) break;  // TODO: image-path SOA reload
+            if (mResource->mElasticIdx >= 0) break;  // already registered via clone
+            auto runtime = mOpenCLBackend->getOpenCLRuntime();
+            auto* ectx = runtime ? runtime->getElasticContext() : nullptr;
+            if (!ectx || !ectx->is_enabled()) break;
+            // Drop the freshly-allocated kernel buffer: ownership now belongs
+            // to the elastic system, which will reallocate via its pool-aware
+            // path inside the recipe. The one wasted convert dispatch we just
+            // ran is the per-tensor "elastic registration tax" — paid once at
+            // init, avoids shared_ptr ownership-transfer gymnastics.
+            mResource->mKernelBuffer.reset();
+
+            const std::size_t host_bytes   = cpy_size;
+            const std::size_t kbuf_bytes   = buffer_size;
+            mResource->mElasticHostBytes   = host_bytes;
+            mResource->mElasticKBufBytes   = kbuf_bytes;
+
+            // Tensor name from the op (if present) else a synthetic — used
+            // by pin policy (norm/k/v/q matches → pin) and metrics dump.
+            std::string name = (mOp && mOp->name())
+                ? std::string(mOp->name()->c_str())
+                : std::string("conv_anon");
+
+            // Geometry the recipe needs to re-dispatch the convert kernel.
+            // Captured by value so the lambda is self-contained and survives
+            // onClone-driven destruction of the original Execution.
+            std::shared_ptr<ConvBufResource> rcap = mResource;
+            MNN::OpenCLRuntime* rt_cap            = runtime;
+            const int precision_cap               = mOpenCLBackend->getPrecision();
+            const int num_quant_bit               = mResource->mNumQuantBit;
+            const int in_ch                       = mResource->mInputChannel;
+            const int out_ch                      = mResource->mOutputChannel;
+
+            auto recipe = [rcap, rt_cap, precision_cap, num_quant_bit,
+                           in_ch, out_ch, host_bytes, kbuf_bytes](
+                const void* host_ptr,
+                std::size_t /*logical_bytes*/,
+                const std::function<void*(std::size_t)>& alloc_sub)
+                -> MNN::Elastic::ElasticBufferHandle {
+                MNN::Elastic::ElasticBufferHandle out;
+
+                // (1) Acquire fresh device-side kernel buffer (pool first).
+                cl::Buffer* kbuf = static_cast<cl::Buffer*>(alloc_sub(kbuf_bytes));
+                if (kbuf == nullptr) return out;
+                // Aliased shared_ptr with no-op deleter — elastic owns the
+                // underlying buffer; mResource just observes it.
+                rcap->mKernelBuffer = std::shared_ptr<cl::Buffer>(
+                    kbuf, [](cl::Buffer*) {});
+
+                // (2) Temp host-mapped buffer for raw weight bytes. Not pooled
+                //     (single use, freed at scope exit). cpy_size from setup.
+                cl_int res = CL_SUCCESS;
+                cl::Buffer tmp(rt_cap->context(),
+                               CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR,
+                               host_bytes);
+                void* mp = rt_cap->commandQueue().enqueueMapBuffer(
+                    tmp, CL_TRUE, CL_MAP_WRITE, 0, host_bytes,
+                    nullptr, nullptr, &res);
+                if (mp == nullptr || res != CL_SUCCESS) return out;
+                std::memcpy(mp, host_ptr, host_bytes);
+                rt_cap->commandQueue().enqueueUnmapMemObject(tmp, mp);
+
+                // (3) Re-dispatch the SOA convert kernel. Same logic as
+                //     convertToQuantWeight1x1Buffer but standalone — we don't
+                //     hold an Execution reference (lifetime hazard with
+                //     onClone). buildKernelWithCache hits cache on second
+                //     call, so re-dispatch is cheap (~tens of us).
+                std::set<std::string> bopts;
+                if (num_quant_bit == 8)      bopts.emplace("-DUSE_LOW_BIT_WEIGHT_INT8");
+                else if (num_quant_bit == 4) bopts.emplace("-DUSE_LOW_BIT_WEIGHT_INT4");
+
+                auto kwrap = rt_cap->buildKernelWithCache(
+                    "buffer_convert_quant",
+                    "conv2d_1x1_weight_quant_buffer",
+                    bopts, precision_cap);
+                if (kwrap == nullptr) return out;
+                auto kernel = kwrap->get();
+                const uint32_t gws0 = static_cast<uint32_t>(
+                    UP_DIV(in_ch, PACK_CIN));
+                const uint32_t gws1 = static_cast<uint32_t>(
+                    UP_DIV(out_ch, PACK_COUT));
+                uint32_t idx = 0;
+                kernel.setArg(idx++, gws0);
+                kernel.setArg(idx++, gws1);
+                kernel.setArg(idx++, tmp);
+                kernel.setArg(idx++, *kbuf);
+                kernel.setArg(idx++, in_ch);
+                kernel.setArg(idx++, out_ch);
+
+                const uint32_t maxWg = static_cast<uint32_t>(
+                    rt_cap->getMaxWorkGroupSize(kwrap));
+                const uint32_t lws0  = 16u;
+                const uint32_t lws1  = std::max((uint32_t)1, maxWg / 16u);
+                cl::Event ev;
+                rt_cap->commandQueue().enqueueNDRangeKernel(
+                    kernel, cl::NullRange,
+                    cl::NDRange(ROUND_UP(gws0, lws0), ROUND_UP(gws1, lws1)),
+                    cl::NDRange(lws0, lws1), nullptr, &ev);
+                ev.wait();  // ensure the convert finishes before the buffer
+                            // is exposed to downstream kernels
+
+                out.primary       = static_cast<void*>(kbuf);
+                out.primary_bytes = kbuf_bytes;
+                return out;
+            };
+
+            mResource->mElasticIdx = ectx->register_weight_with_recipe(
+                name, mFilterDataPtr, host_bytes, std::move(recipe));
+        } while (false);
+#endif
     }else {
         if(preAllocGpuMem){
             getInfoFromOpLowMemory(nullptr);
@@ -1321,6 +1444,18 @@ ErrorCode ConvBufLowMemoryExecution::onExecute(const std::vector<Tensor *> &inpu
     MNN_PRINT("Start ConvBufLowMemoryExecution onExecute !\n");
 #endif
     auto runtime = mOpenCLBackend->getOpenCLRuntime();
+#ifdef MNN_USE_ELASTIC
+    // Hook B (spec §5): before kernel dispatch, ensure the weight is on
+    // device — and if not, evict MRU-retain order to fit budget then
+    // reload via the recipe captured in Hook A. Idempotent (no-op when
+    // already resident). mElasticIdx < 0 means this Execution's path
+    // wasn't registered (e.g. image / cachedMmap path), so we no-op.
+    if (mResource->mElasticIdx >= 0) {
+        if (auto* ectx = runtime->getElasticContext()) {
+            ectx->ensure_and_touch(mResource->mElasticIdx);
+        }
+    }
+#endif
 #ifdef ENABLE_OPENCL_TIME_PROFILER
     int idx = 0;
 #else
