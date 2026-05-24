@@ -81,6 +81,7 @@ option(MNN_INTERNAL "Build with MNN internal features, such as model authenticat
 option(MNN_JNI "Build MNN Jni for java to use" OFF)
 option(MNN_SUPPORT_BF16 "Enable MNN's bf16 op" OFF)
 option(MNN_LOW_MEMORY "Build MNN support low memory for weight quant model." OFF)
+option(MNN_ELASTIC "Enable elastic weight memory management (phase 1, static budget). Requires an enabled GPU backend (OpenCL in phase 1)." OFF)
 option(MNN_CPU_WEIGHT_DEQUANT_GEMM "Build MNN CPU weight dequant related gemm kernels." OFF)
 option(MNN_BUILD_AUDIO "Build audio api in MNN." OFF)
 option(MNN_SME2 "Use Arm sme2 instructions" ON)
@@ -514,6 +515,15 @@ FILE(GLOB MNN_Utils_SRC ${CMAKE_CURRENT_LIST_DIR}/source/utils/*)
 add_library(MNNUtils OBJECT ${MNN_Utils_SRC})
 list(APPEND MNN_OBJECTS_TO_LINK $<TARGET_OBJECTS:MNNUtils>)
 list(APPEND MNN_TARGETS MNNUtils)
+
+# Elastic weight management (gated; Stage 1 = pure logic only)
+if(MNN_ELASTIC)
+    # Propagate to all downstream targets (tests, integration hooks).
+    add_definitions(-DMNN_USE_ELASTIC=1)
+    add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/source/elastic)
+    list(APPEND MNN_OBJECTS_TO_LINK $<TARGET_OBJECTS:MNNElastic>)
+    list(APPEND MNN_TARGETS MNNElastic)
+endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/source/backend/cpu/CMakeLists.txt)
 
