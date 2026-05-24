@@ -6,8 +6,12 @@
 
 #include "backend/opencl/elastic/OpenCLElasticContext.hpp"
 
+#include <algorithm>
+#include <cstdio>
+
 #include "backend/opencl/core/runtime/OpenCLRuntime.hpp"
 #include "backend/opencl/core/runtime/OpenCLWrapper.hpp"
+#include "elastic/Prefetcher.hpp"
 
 namespace MNN {
 namespace OpenCL {
@@ -156,6 +160,25 @@ void OpenCLElasticContext::ensure_and_touch(BlockIdx idx) {
     if (!mEnabled) return;
     if (idx < 0 || idx >= static_cast<BlockIdx>(mWbm.block_count())) return;
 
+    // Spec §8 prefetch: issue WILLNEED hints for the access history's
+    // currently-evicted blocks BEFORE the synchronous reload below. The
+    // syscall returns immediately and lets the kernel start reading mmap
+    // pages so the device.write inside ensure_resident doesn't stall on a
+    // page fault. Skip on non-Linux (Prefetcher::prefetch returns false).
+    if (mConfig.prefetch_lookahead > 0 && !mAccessHistory.empty()) {
+        for (BlockIdx p : mAccessHistory) {
+            if (p < 0 || p >= static_cast<BlockIdx>(mWbm.block_count())) continue;
+            if (mWbm.is_resident(p)) {
+                ++mMetrics.prefetch_skipped;  // already hot on device
+                continue;
+            }
+            const auto& blk = mWbm.block(p);
+            if (MNN::Elastic::Prefetcher::prefetch(blk.host_ptr, blk.byte_size)) {
+                ++mMetrics.prefetch_issued;
+            }
+        }
+    }
+
     // Spec §5 Hook B sequence: check residency → if not, free up space → reload.
     if (!mWbm.is_resident(idx)) {
         const std::size_t want = mWbm.block(idx).byte_size;
@@ -169,6 +192,26 @@ void OpenCLElasticContext::ensure_and_touch(BlockIdx idx) {
         mBackend.ensure_resident(idx);
     }
     mWbm.touch(idx, mCurrentToken);
+
+    // Update access history (front=oldest). Cap at lookahead size; pop oldest
+    // when over. Cyclic LLM access pattern means this approximates "next
+    // lookahead ops will be the last lookahead ops".
+    mAccessHistory.push_back(idx);
+    while (mAccessHistory.size() >
+           static_cast<std::size_t>(std::max(1, mConfig.prefetch_lookahead))) {
+        mAccessHistory.pop_front();
+    }
+}
+
+std::uint64_t OpenCLElasticContext::advance_token() {
+    ++mCurrentToken;
+    // Per-N-token metrics dump (spec §13). At interval=0 dump never fires.
+    if (mEnabled && mMetricsEveryN > 0 &&
+        (mCurrentToken % mMetricsEveryN) == 0) {
+        auto line = mMetrics.dump_line(mBackend, mWbm, mTargetBytes, mCurrentToken);
+        std::printf("%s\n", line.c_str());
+    }
+    return mCurrentToken;
 }
 
 }  // namespace OpenCL

@@ -23,8 +23,11 @@
 #include <memory>
 #include <string>
 
+#include <deque>
+
 #include "elastic/ElasticBackend.hpp"
 #include "elastic/ElasticConfig.hpp"
+#include "elastic/ElasticMetrics.hpp"
 #include "elastic/PinPolicy.hpp"
 #include "elastic/WeightBufferManager.hpp"
 
@@ -104,8 +107,16 @@ public:
     // value drives MRU-retain ordering inside the WBM. Default starts at 1
     // so that the initial mark_resident snapshot leaves all blocks with
     // last_use_token=0, sorting older than the first real touch.
-    void          advance_token()       { ++mCurrentToken; }
+    // Advances token id AND, if metrics_every_n_tokens > 0 and we hit the
+    // boundary, logs a one-line metrics dump (spec §13). Returns the new
+    // token id.
+    std::uint64_t advance_token();
     std::uint64_t current_token() const { return mCurrentToken; }
+
+    // Set how often advance_token should emit a metrics line. 0 = never.
+    // Default 16 — tight enough to catch transients, loose enough to not
+    // spam the log on a long generation.
+    void set_metrics_interval(std::uint32_t n) { mMetricsEveryN = n; }
 
     // ============ Inspectors (used by Stage 4 metrics dump) ==============
     bool        is_enabled()      const { return mEnabled; }
@@ -140,6 +151,17 @@ private:
     std::uint64_t mCurrentToken   = 1;
     bool          mEnabled        = false;
     bool          mFinalized      = false;
+
+    // Spec §8 prefetch: most-recent-N access history. Hook B walks this on
+    // every call and issues madvise WILLNEED on every still-evicted entry,
+    // amortising the syscall cost across one lookahead-sized window.
+    // Assumption: LLM access is layer-cyclic, so recent history ≈ future
+    // window. Wrong for non-cyclic ops, but those cause empty deque entries
+    // not incorrect behaviour.
+    std::deque<MNN::Elastic::BlockIdx> mAccessHistory;
+
+    MNN::Elastic::ElasticMetrics mMetrics;
+    std::uint32_t                mMetricsEveryN = 16;
 };
 
 }  // namespace OpenCL
