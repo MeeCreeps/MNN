@@ -1,0 +1,133 @@
+//
+//  OpenCLElasticContext.hpp
+//  MNN — elastic Stage 3 (OpenCL-side concrete wrapper)
+//
+//  Per-OpenCLRuntime container for elastic state: WBM, byte-keyed pool,
+//  the ElasticBackend with OpenCL cl::Buffer alloc/free wired up, and a map
+//  of per-block reload recipes. The recipe pattern is what makes spec §12
+//  work without WBM having to know about INT4 layouts: each Execution
+//  registers a closure that knows how to rebuild its device buffers from
+//  host mmap bytes (single buffer for F16, two sub-buffers + convert kernel
+//  for INT4 SOA).
+//
+
+#ifndef MNN_OPENCL_ELASTIC_CONTEXT_HPP
+#define MNN_OPENCL_ELASTIC_CONTEXT_HPP
+
+#if defined(MNN_USE_ELASTIC)
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+
+#include "elastic/ElasticBackend.hpp"
+#include "elastic/ElasticConfig.hpp"
+#include "elastic/PinPolicy.hpp"
+#include "elastic/WeightBufferManager.hpp"
+
+namespace MNN {
+class OpenCLRuntime;  // defined in source/backend/opencl/core/runtime/OpenCLRuntime.hpp
+namespace OpenCL {
+
+class OpenCLElasticContext {
+public:
+    // Per-tensor reload recipe. Captures whatever state the calling Execution
+    // needs to rebuild its device-side buffers from host bytes:
+    //   * non-SOA F16: alloc one cl::Buffer via alloc_sub, write host bytes.
+    //   * SOA INT4: alloc two sub-buffers (quants + dequant_scale) via
+    //     alloc_sub, dispatch convert kernel from raw host bytes → quants,
+    //     populate dequant_scale from captured source data.
+    // Recipe MUST also update the caller's per-tensor state (e.g.
+    // mResource->mKernelBuffer) so the calling Execution's next kernel
+    // dispatch picks up the fresh device pointer.
+    //
+    // Args:
+    //   host_ptr        mmap-stable raw weight bytes
+    //   logical_bytes   WBM block byte_size (informational)
+    //   alloc_sub       helper: pool-first, then fresh OpenCL alloc.
+    //                   Returned void* is a heap-allocated cl::Buffer*.
+    using ReloadRecipe = std::function<MNN::Elastic::ElasticBufferHandle(
+        const void* host_ptr,
+        std::size_t logical_bytes,
+        const std::function<void*(std::size_t)>& alloc_sub)>;
+
+    OpenCLElasticContext(OpenCLRuntime* runtime,
+                         const MNN::Elastic::ElasticConfig& cfg);
+    ~OpenCLElasticContext();
+
+    OpenCLElasticContext(const OpenCLElasticContext&)            = delete;
+    OpenCLElasticContext& operator=(const OpenCLElasticContext&) = delete;
+
+    // ============ Hook A: weight load completion =========================
+    // Called by the Execution after its initial weight upload has completed.
+    // Returns a stable BlockIdx the caller stores on its per-tensor resource
+    // (e.g. into ConvBufResource::mElasticIdx) for use by Hook B.
+    // Applies pin policy (spec §6) by suffix match on tensor_name, and the
+    // token_embd outside-budget rule (spec §7) when the name matches.
+    MNN::Elastic::BlockIdx register_weight(
+        const std::string& tensor_name,
+        const void* host_ptr,
+        std::size_t bytes,
+        const MNN::Elastic::ElasticBufferHandle& initial_handle,
+        ReloadRecipe recipe);
+
+    // Call once after all weights are registered (e.g. at end of Session
+    // setup). Sizes pool cap to max-unpinned and finalises target_bytes.
+    void finalize_registration();
+
+    // ============ Hook B: per-op pre-dispatch ============================
+    // Wraps spec §5's compact eviction-then-reload sequence. Idempotent if
+    // already resident.
+    void ensure_and_touch(MNN::Elastic::BlockIdx idx);
+
+    // ============ Token tick =============================================
+    // The LLM engine calls advance_token() once per generated token. The
+    // value drives MRU-retain ordering inside the WBM. Default starts at 1
+    // so that the initial mark_resident snapshot leaves all blocks with
+    // last_use_token=0, sorting older than the first real touch.
+    void          advance_token()       { ++mCurrentToken; }
+    std::uint64_t current_token() const { return mCurrentToken; }
+
+    // ============ Inspectors (used by Stage 4 metrics dump) ==============
+    bool        is_enabled()      const { return mEnabled; }
+    std::size_t target_bytes()    const { return mTargetBytes; }
+    std::size_t token_embd_bytes() const { return mTokenEmbdBytes; }
+
+    const MNN::Elastic::ElasticConfig&       config()  const { return mConfig; }
+    const MNN::Elastic::WeightBufferManager& wbm()     const { return mWbm; }
+    MNN::Elastic::WeightBufferManager&       wbm()           { return mWbm; }
+    MNN::Elastic::ElasticBackend&            backend()       { return mBackend; }
+    const MNN::Elastic::ElasticBackend&      backend() const { return mBackend; }
+
+private:
+    // Backend callbacks (constructed once in init list).
+    MNN::Elastic::ElasticBackendCallbacks make_callbacks();
+    // OpenCL-specific: heap-alloc a new cl::Buffer of the requested size.
+    void* opencl_alloc(std::size_t bytes);
+    // OpenCL-specific: delete the heap cl::Buffer.
+    void  opencl_free (void* buf, std::size_t bytes);
+
+    OpenCLRuntime*                                  mRuntime;
+    MNN::Elastic::ElasticConfig                     mConfig;
+    MNN::Elastic::PinPolicy                         mPinPolicy;
+    // Declaration order matters: mBackend constructs against &mWbm and
+    // captures `this` into its callbacks, so mWbm + mRecipes must precede it.
+    MNN::Elastic::WeightBufferManager               mWbm;
+    std::map<MNN::Elastic::BlockIdx, ReloadRecipe>  mRecipes;
+    MNN::Elastic::ElasticBackend                    mBackend;
+
+    std::size_t   mTokenEmbdBytes = 0;
+    std::size_t   mTargetBytes    = 0;
+    std::uint64_t mCurrentToken   = 1;
+    bool          mEnabled        = false;
+    bool          mFinalized      = false;
+};
+
+}  // namespace OpenCL
+}  // namespace MNN
+
+#endif  // MNN_USE_ELASTIC
+#endif  // MNN_OPENCL_ELASTIC_CONTEXT_HPP

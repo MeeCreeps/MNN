@@ -380,6 +380,12 @@ OpenCLRuntime::~OpenCLRuntime() {
 #ifdef LOG_VERBOSE
     MNN_PRINT("start ~OpenCLRuntime !\n");
 #endif
+#ifdef MNN_USE_ELASTIC
+    // Reset before the cl::Context / queues are torn down — the elastic
+    // context's destructor releases any cached/resident cl::Buffer instances
+    // which need a live context.
+    mElasticContext.reset();
+#endif
     clearEvent();
     mBuildProgramMap.clear();
     mCommandQueuePtr.reset();
@@ -1091,3 +1097,30 @@ void OpenCLRuntime::printEventTime(){
 #endif
 }
 } // namespace MNN
+
+#ifdef MNN_USE_ELASTIC
+// Defined out-of-class in a separate include block so the heavy elastic
+// header (which transitively pulls in std::map, lambdas, etc.) only enters
+// the translation unit when MNN_ELASTIC is on. The accessor signature was
+// declared inside OpenCLRuntime in the header.
+#include "backend/opencl/elastic/OpenCLElasticContext.hpp"
+#include "elastic/ElasticConfig.hpp"
+
+namespace MNN {
+
+MNN::OpenCL::OpenCLElasticContext* OpenCLRuntime::getElasticContext() {
+    // Lazy single-shot init: read env on first call, build context if
+    // enabled. mElasticContextInitTried prevents retrying on every call
+    // (env unchanged across runtime lifetime, so cheap on the hot path).
+    if (!mElasticContextInitTried) {
+        mElasticContextInitTried = true;
+        auto cfg = MNN::Elastic::ElasticConfig::from_env();
+        if (cfg.enabled && cfg.budget_mb > 0) {
+            mElasticContext.reset(new MNN::OpenCL::OpenCLElasticContext(this, cfg));
+        }
+    }
+    return mElasticContext.get();
+}
+
+}  // namespace MNN
+#endif

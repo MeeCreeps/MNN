@@ -28,6 +28,10 @@
 
 namespace MNN {
 
+#ifdef MNN_USE_ELASTIC
+namespace OpenCL { class OpenCLElasticContext; }  // fwd-decl for the member
+#endif
+
 #define CL_CONTEXT_PERF_HINT_QCOM 0x40C2
 #define CL_PERF_HINT_HIGH_QCOM 0x40C3
 #define CL_PERF_HINT_NORMAL_QCOM 0x40C4
@@ -183,6 +187,16 @@ public:
 
     std::pair<const void*, size_t> makeCache(void* tuneInfo);
     bool setCache(std::pair<const void*, size_t> cache);
+
+#ifdef MNN_USE_ELASTIC
+    // Elastic weight memory management context (spec §4 backend wrapper).
+    // Lazy-initialised on first access from ElasticConfig::from_env() so
+    // existing OpenCLRuntime call-sites stay unchanged when MNN_ELASTIC=OFF
+    // or when the env doesn't enable it. Returns nullptr if elastic is
+    // disabled. Lifetime = OpenCLRuntime.
+    MNN::OpenCL::OpenCLElasticContext* getElasticContext();
+#endif
+
 private:
     bool loadProgram(const std::string &programName, cl::Program *program);
     bool buildProgram(const std::string &buildOptionsStr, cl::Program *program);
@@ -244,6 +258,13 @@ private:
     std::map<std::string, std::vector<TuneInfo>> mTuneLws;
     std::vector<uint8_t> mBuffer;
     RuntimeInitInfo mInitInfo;
+
+#ifdef MNN_USE_ELASTIC
+    // Forward-declared in the namespace block above; concrete type only
+    // needed at the .cpp where we actually construct/destruct.
+    std::unique_ptr<MNN::OpenCL::OpenCLElasticContext> mElasticContext;
+    bool mElasticContextInitTried = false;
+#endif
 };
 
 } // namespace MNN
