@@ -109,14 +109,16 @@ public:
     // last_use_token=0, sorting older than the first real touch.
     // Advances token id AND, if metrics_every_n_tokens > 0 and we hit the
     // boundary, logs a one-line metrics dump (spec §13). Returns the new
-    // token id.
+    // token id. Intended to be called by the LLM engine per generated token;
+    // metrics also fire on the internal op counter (see below) so calling
+    // this is OPTIONAL for getting useful telemetry.
     std::uint64_t advance_token();
     std::uint64_t current_token() const { return mCurrentToken; }
 
-    // Set how often advance_token should emit a metrics line. 0 = never.
-    // Default 16 — tight enough to catch transients, loose enough to not
-    // spam the log on a long generation.
-    void set_metrics_interval(std::uint32_t n) { mMetricsEveryN = n; }
+    // How often the per-op metrics dump fires (counted in ensure_and_touch
+    // calls, NOT tokens). Default 256 ≈ 1 dump per few tokens on a 32-layer
+    // model. Set to 0 to disable per-op dumping (advance_token still dumps).
+    void set_metrics_interval_ops(std::uint32_t n) { mMetricsEveryOps = n; }
 
     // ============ Inspectors (used by Stage 4 metrics dump) ==============
     bool        is_enabled()      const { return mEnabled; }
@@ -149,6 +151,14 @@ private:
     std::size_t   mTokenEmbdBytes = 0;
     std::size_t   mTargetBytes    = 0;
     std::uint64_t mCurrentToken   = 1;
+    // Per-op monotonic counter. ensure_and_touch increments this on every
+    // call and uses it as the touch value for MRU ordering. Decoupling from
+    // mCurrentToken means we get correct MRU eviction even when the LLM
+    // engine doesn't know to call advance_token() — which is the realistic
+    // case for a drop-in integration. Op count is also what drives the
+    // automatic metrics dump (see mMetricsEveryOps).
+    std::uint64_t mOpCounter      = 1;
+    std::uint32_t mMetricsEveryOps = 256;
     bool          mEnabled        = false;
     bool          mFinalized      = false;
 
@@ -163,6 +173,10 @@ private:
     MNN::Elastic::ElasticMetrics mMetrics;
     std::uint32_t                mMetricsEveryN = 16;
 };
+
+// Convenience: not all metrics dumps should use the op counter; the explicit
+// advance_token path stays on token cadence. Both call into the same
+// ElasticMetrics object so deltas are consistent.
 
 }  // namespace OpenCL
 }  // namespace MNN

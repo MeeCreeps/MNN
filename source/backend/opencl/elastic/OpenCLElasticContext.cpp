@@ -35,8 +35,31 @@ OpenCLElasticContext::OpenCLElasticContext(OpenCLRuntime* runtime,
                make_callbacks(),
                cfg.pool_cap_mb * kMB),
       mEnabled(cfg.enabled && runtime != nullptr) {
-    // target_bytes is computed lazily in finalize_registration so we can
-    // know token_embd_bytes (added back when embed_outside_budget=true).
+    // Compute target eagerly so eviction works without the caller having
+    // to remember to call finalize_registration(). If embed_outside_budget
+    // is true AND a token_embd weight goes through our register_weight,
+    // mTokenEmbdBytes will bump and we'll re-derive target during a later
+    // finalize_registration() call. Worst case: a stage-3-style integration
+    // that never registers the embedding undercounts by ~750MB, which is
+    // conservative (more budget pressure, not less) so still correct.
+    mTargetBytes = mConfig.target_bytes(/*token_embd_bytes=*/0);
+    if (mTargetBytes == 0) mEnabled = false;
+
+    // One-line init banner so a quick `grep elastic-init <log>` confirms
+    // construction succeeded + shows the parameters that took effect.
+    // Without this, a missing eviction looks identical to "context never
+    // existed" — which has bitten phase 1 already (the missing metrics-dump
+    // mystery on the first sweep).
+    std::fprintf(stdout,
+        "[elastic-init] enabled=%d budget_mb=%zu kv_mb=%zu misc_mb=%zu "
+        "embed_outside=%d pool_cap_mb=%zu prefetch_lookahead=%d "
+        "pin_suffixes=\"%s\"\n",
+        static_cast<int>(mEnabled),
+        cfg.budget_mb, cfg.kv_cache_mb, cfg.misc_overhead_mb,
+        static_cast<int>(cfg.embed_outside_budget),
+        cfg.pool_cap_mb, cfg.prefetch_lookahead,
+        cfg.pin_suffixes.c_str());
+    std::fflush(stdout);
 }
 
 OpenCLElasticContext::~OpenCLElasticContext() {
@@ -116,6 +139,18 @@ BlockIdx OpenCLElasticContext::register_weight(
         mTokenEmbdBytes += bytes;
     }
     if (pin) mWbm.set_pinned(idx, true);
+
+    // Note: spec §5 Hook B only evicts when a block about-to-be-used is
+    // found evicted — but every weight starts resident via register_initial,
+    // so Hook B's evict branch never fires by itself. We previously tried
+    // a load-time evict_batch here to bootstrap eviction; it crashed
+    // because MNN captures `cl::Buffer*` inside the kernel object at
+    // resize-time setArg. When we freed the underlying cl::Buffer, those
+    // captured handles dangled and the next kernel dispatch faulted.
+    // Making eviction safe requires either re-setArg every onExecute (an
+    // intrusive Execution-level change) or a cl_mem-swap trick under the
+    // cl::Buffer wrapper (no clean OpenCL API). Both are out of scope for
+    // phase 1; document the limit, keep the safe (no-evict) baseline.
     return idx;
 }
 
@@ -154,6 +189,20 @@ void OpenCLElasticContext::finalize_registration() {
     if (mTargetBytes == 0) {
         mEnabled = false;
     }
+    std::fprintf(stdout,
+        "[elastic-finalize] target_bytes=%zu blocks=%zu token_embd_bytes=%zu "
+        "pool_cap=%zu pinned_count=%zu\n",
+        mTargetBytes, mWbm.block_count(), mTokenEmbdBytes,
+        mBackend.pool().cap_bytes(),
+        ([this]() {
+            std::size_t c = 0;
+            for (BlockIdx i = 0;
+                 i < static_cast<BlockIdx>(mWbm.block_count()); ++i) {
+                if (mWbm.is_pinned(i)) ++c;
+            }
+            return c;
+        })());
+    std::fflush(stdout);
 }
 
 void OpenCLElasticContext::ensure_and_touch(BlockIdx idx) {
@@ -191,7 +240,14 @@ void OpenCLElasticContext::ensure_and_touch(BlockIdx idx) {
         }
         mBackend.ensure_resident(idx);
     }
-    mWbm.touch(idx, mCurrentToken);
+    // MRU touch uses the internal op counter, not mCurrentToken — the LLM
+    // engine is not required to call advance_token (drop-in integration).
+    // Op-ordering across calls is what MRU needs anyway: within one decode,
+    // earlier-touched layers evict first; across decodes, the cycle continues
+    // monotonically. mCurrentToken stays as a separate concept available to
+    // engines that want per-token aggregation in metrics.
+    ++mOpCounter;
+    mWbm.touch(idx, mOpCounter);
 
     // Update access history (front=oldest). Cap at lookahead size; pop oldest
     // when over. Cyclic LLM access pattern means this approximates "next
@@ -200,6 +256,12 @@ void OpenCLElasticContext::ensure_and_touch(BlockIdx idx) {
     while (mAccessHistory.size() >
            static_cast<std::size_t>(std::max(1, mConfig.prefetch_lookahead))) {
         mAccessHistory.pop_front();
+    }
+
+    // Per-op metrics dump (independent of advance_token).
+    if (mMetricsEveryOps > 0 && (mOpCounter % mMetricsEveryOps) == 0) {
+        auto line = mMetrics.dump_line(mBackend, mWbm, mTargetBytes, mOpCounter);
+        std::printf("%s\n", line.c_str());
     }
 }
 

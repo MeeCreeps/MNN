@@ -98,6 +98,11 @@ public:
     ElasticBackend(const ElasticBackend&)            = delete;
     ElasticBackend& operator=(const ElasticBackend&) = delete;
 
+    // Test-only: emulate the old destructor-frees-everything behaviour so
+    // BackendNoLeakAtDtor and similar tests can still verify free_sub
+    // accounting. Production teardown skips this (see ~ElasticBackend).
+    void drain_for_test();
+
     // --- Spec §4 API -------------------------------------------------------
 
     // No-op if already resident. Otherwise: reload from host via the

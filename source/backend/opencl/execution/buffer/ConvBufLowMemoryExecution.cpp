@@ -9,6 +9,7 @@
 #ifdef MNN_USE_ELASTIC
 #include "backend/opencl/elastic/OpenCLElasticContext.hpp"
 #include "backend/opencl/core/runtime/OpenCLRuntime.hpp"
+#include "elastic/ElasticConfig.hpp"
 #include <cstring>
 #endif
 // #define LOG_VERBOSE
@@ -279,6 +280,18 @@ void ConvBufLowMemoryExecution::set1x1WeightLowMemory() {
         if(UP_DIV(mResource->mInputChannel, actual_packCin) <= 16384 && ROUND_UP(mResource->mOutputChannel, PACK_COUT) <= 16384){
             mResource->mUseImage = true;
         }
+#ifdef MNN_USE_ELASTIC
+        // Image-path SOA reload would need a cl::Image2D-aware pool + recipe
+        // we haven't built in phase 1. Force buffer path when elastic is on
+        // — slightly slower kernel but the (much bigger) eviction win
+        // dominates. Env lookup is one syscall per Execution, not per op.
+        {
+            auto __ecfg = MNN::Elastic::ElasticConfig::from_env();
+            if (__ecfg.enabled && __ecfg.budget_mb > 0) {
+                mResource->mUseImage = false;
+            }
+        }
+#endif
         auto staticMapAlloc = mOpenCLBackend->getStaticAllocatorMMap();
         if(mResource->mUseImage){
             size_t w = UP_DIV(mResource->mInputChannel, actual_packCin);

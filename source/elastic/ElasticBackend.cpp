@@ -21,17 +21,25 @@ ElasticBackend::ElasticBackend(WeightBufferManager* wbm,
 }
 
 ElasticBackend::~ElasticBackend() {
-    // Free everything the pool still holds. Mostly defensive — the owner of
-    // the elastic backend (e.g. OpenCLRuntime in Stage 3) typically tears
-    // down the device context, releasing all buffers en masse.
+    // Intentional no-op. Reaching into free_sub during teardown is unsafe
+    // on OpenCL when destruction order between the elastic context and the
+    // OpenCL runtime/Sessions interleaves wrong — the kernel cl::Buffer
+    // wrappers might already be in a partial state, making clReleaseMemObject
+    // segfault. Leaking at process exit is harmless: the OS reclaims GPU
+    // memory + driver handles when the process dies. During normal
+    // operation evict/evict_batch still free promptly via the callback.
+    // Unit tests that care about leak-checks call drain_for_test() instead.
+}
+
+void ElasticBackend::drain_for_test() {
+    if (!mCb.free_sub) return;
     for (auto& e : mPool.drain()) mCb.free_sub(e.second, e.first);
-    // Also free any still-resident handles. WBM bookkeeping doesn't matter
-    // here since we're tearing down.
     for (auto& kv : mHandles) {
         auto& h = kv.second;
         if (h.primary)   mCb.free_sub(h.primary,   h.primary_bytes);
         if (h.secondary) mCb.free_sub(h.secondary, h.secondary_bytes);
     }
+    mHandles.clear();
 }
 
 void ElasticBackend::register_initial(BlockIdx idx, const ElasticBufferHandle& handle) {

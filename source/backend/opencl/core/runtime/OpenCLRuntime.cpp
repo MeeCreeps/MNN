@@ -1103,6 +1103,7 @@ void OpenCLRuntime::printEventTime(){
 // header (which transitively pulls in std::map, lambdas, etc.) only enters
 // the translation unit when MNN_ELASTIC is on. The accessor signature was
 // declared inside OpenCLRuntime in the header.
+#include <cstdio>
 #include "backend/opencl/elastic/OpenCLElasticContext.hpp"
 #include "elastic/ElasticConfig.hpp"
 
@@ -1115,6 +1116,12 @@ MNN::OpenCL::OpenCLElasticContext* OpenCLRuntime::getElasticContext() {
     if (!mElasticContextInitTried) {
         mElasticContextInitTried = true;
         auto cfg = MNN::Elastic::ElasticConfig::from_env();
+        std::fprintf(stdout,
+            "[elastic-getctx] first-call: env_enabled=%d budget_mb=%zu "
+            "→ will construct=%d\n",
+            static_cast<int>(cfg.enabled), cfg.budget_mb,
+            static_cast<int>(cfg.enabled && cfg.budget_mb > 0));
+        std::fflush(stdout);
         if (cfg.enabled && cfg.budget_mb > 0) {
             mElasticContext.reset(new MNN::OpenCL::OpenCLElasticContext(this, cfg));
         }

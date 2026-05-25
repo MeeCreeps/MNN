@@ -388,8 +388,10 @@ public:
             ElasticBackend backend(&wbm, make_callbacks(dev), /*cap=*/512);
             for (auto i : ids) backend.ensure_resident(i);
             backend.evict(ids[1]);  // one in pool, two still resident
+            // Production teardown intentionally leaks (see ~ElasticBackend
+            // comment). Tests use drain_for_test to verify accounting.
+            backend.drain_for_test();
         }
-        // Backend gone — every alloc must have a matching free.
         MNNTEST_ASSERT(dev.alloc_count == dev.free_count);
         MNNTEST_ASSERT(dev.outstanding_allocs() == 0);
         MNNTEST_ASSERT(dev.size_mismatches()    == 0);

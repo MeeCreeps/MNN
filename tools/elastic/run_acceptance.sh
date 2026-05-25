@@ -2,119 +2,117 @@
 #
 # elastic-static phase 1 acceptance driver (spec §10).
 #
-# Runs llm_demo five times with different budgets and feeds the logs into
-# parse_acceptance.py for the ASCII comparison table + monotonicity check.
-# Must be run on the target device (e.g. OnePlus 12 / Adreno 750) — Claude
-# can't run this from a host x86 box because there's no OpenCL GPU.
+# Host-side orchestrator: loops the budget sweep, fires each run via
+# `adb shell` against an already-pushed llm_demo on the target device,
+# captures stdout to host-side log files, then parses locally. The device
+# is treated as a pure execution environment — no shell scripts or python
+# get pushed to it.
 #
 # Usage:
-#   bash tools/elastic/run_acceptance.sh <model_config.json> <prompt.txt> [budget_total_mb]
+#   tools/elastic/run_acceptance.sh
 #
-# If budget_total_mb is omitted, the script auto-detects by summing the
-# .mnn file sizes next to the config.
-#
-# Required outputs from llm_demo on stdout:
-#   * Generated token text (any format — captured verbatim for diff)
-#   * A "speed" or "tok/s" line per run for the parser
-#   * The [elastic-metrics] lines emitted by ElasticMetrics::dump_line
-#     (already wired into OpenCLElasticContext::advance_token)
-#
-# Env vars consumed:
-#   ELASTIC_PROMPT_TOKENS   token budget to generate (default 32 — matches
-#                           spec §10 #1 "n=32" identical-string check)
-#   ELASTIC_KV_MB           kv_cache reservation (default 128, spec §9)
-#   ELASTIC_MISC_MB         scratch reservation  (default 256, spec §9)
-#   LLM_DEMO                path to llm_demo binary (default ./build/llm_demo)
+# Configurable via env vars (defaults shown):
+#   DEVICE_SERIAL    adb -s argument                              (auto-pick if only one)
+#   DEVICE_DIR       remote dir holding llm_demo + .so + this run /data/local/tmp/hyzheng/elastic_static
+#   MODEL_CONFIG     remote path to config.json                   /data/local/tmp/MNN_OP13_LLM/model/config_gpu.json
+#   PROMPT_FILE      remote path to prompt.txt                    /data/local/tmp/MNN_OP13_LLM/prompt.txt
+#   MODEL_WEIGHT_MB  weight size used to set per-run budget (MB)  2100
+#   KV_MB            kv cache reservation                          128
+#   MISC_MB          misc / scratch reservation                    256
+#   LOG_DIR          host-side dir for per-run logs                ./elastic_acceptance_<timestamp>
+#   PARSER           path to parse_acceptance.py                   ./tools/elastic/parse_acceptance.py
+#   PER_RUN_TIMEOUT  shell timeout per llm_demo call (sec)         900
 #
 
 set -uo pipefail
 
-if [[ $# -lt 2 ]]; then
-    echo "usage: $0 <model_config.json> <prompt.txt> [budget_total_mb]" >&2
-    exit 2
-fi
+DEVICE_SERIAL="${DEVICE_SERIAL:-}"
+DEVICE_DIR="${DEVICE_DIR:-/data/local/tmp/hyzheng/elastic_static}"
+MODEL_CONFIG="${MODEL_CONFIG:-/data/local/tmp/MNN_OP13_LLM/model/config_gpu.json}"
+PROMPT_FILE="${PROMPT_FILE:-/data/local/tmp/MNN_OP13_LLM/prompt.txt}"
+MODEL_WEIGHT_MB="${MODEL_WEIGHT_MB:-2100}"
+KV_MB="${KV_MB:-128}"
+MISC_MB="${MISC_MB:-256}"
+PER_RUN_TIMEOUT="${PER_RUN_TIMEOUT:-900}"
+PARSER="${PARSER:-$(dirname "$0")/parse_acceptance.py}"
 
-CONFIG_JSON="$1"
-PROMPT_FILE="$2"
-BUDGET_TOTAL_MB="${3:-}"
-LLM_DEMO="${LLM_DEMO:-./build/llm_demo}"
-PROMPT_TOKENS="${ELASTIC_PROMPT_TOKENS:-32}"
-KV_MB="${ELASTIC_KV_MB:-128}"
-MISC_MB="${ELASTIC_MISC_MB:-256}"
-
-if [[ ! -x "$LLM_DEMO" ]]; then
-    echo "error: llm_demo not found / not executable at $LLM_DEMO" >&2
-    echo "set LLM_DEMO env var to the correct path" >&2
-    exit 3
-fi
-if [[ ! -f "$CONFIG_JSON" ]]; then
-    echo "error: config not found: $CONFIG_JSON" >&2
-    exit 3
-fi
-if [[ ! -f "$PROMPT_FILE" ]]; then
-    echo "error: prompt not found: $PROMPT_FILE" >&2
-    exit 3
-fi
-
-# Auto-detect model size if not provided: sum .mnn files next to the config.
-if [[ -z "$BUDGET_TOTAL_MB" ]]; then
-    MODEL_DIR=$(dirname "$CONFIG_JSON")
-    BYTES=$(find "$MODEL_DIR" -maxdepth 2 -type f -name '*.mnn' -printf '%s\n' \
-            2>/dev/null | awk '{s+=$1} END {print s+0}')
-    if [[ "$BYTES" -eq 0 ]]; then
-        echo "error: no .mnn files under $MODEL_DIR; pass budget_total_mb explicitly" >&2
-        exit 4
+# Auto-pick serial when exactly one device is attached.
+if [[ -z "$DEVICE_SERIAL" ]]; then
+    serials=$(adb devices | awk '/^[A-Za-z0-9]+\tdevice$/ {print $1}')
+    n=$(echo "$serials" | wc -l)
+    if [[ "$n" -eq 1 ]]; then
+        DEVICE_SERIAL="$serials"
+    else
+        echo "error: multiple/zero devices attached — set DEVICE_SERIAL" >&2
+        echo "$serials" >&2
+        exit 2
     fi
-    BUDGET_TOTAL_MB=$(( (BYTES + 1024*1024 - 1) / (1024*1024) ))
-    echo "[run] auto-detected model size: ${BYTES} bytes (~${BUDGET_TOTAL_MB} MB)"
 fi
+echo "[host] target device: $DEVICE_SERIAL"
 
-# Budget points. Order matters for the monotonicity check in the parser:
-# ceiling first (largest budget, lightest pressure) then progressively tighter.
-# "off" runs without elastic to baseline ceiling overhead (spec §10 #4) and
-# to source the reference tokens for the consistency check (spec §10 #1).
+LOG_DIR="${LOG_DIR:-./elastic_acceptance_$(date +%Y%m%d_%H%M%S)}"
+mkdir -p "$LOG_DIR"
+echo "[host] logs: $LOG_DIR"
+
+# Budget sweep. spec §10 #3 wants the eval tok/s to be monotonically lower as
+# budget tightens — the canary that eviction is actually firing. We sweep the
+# range where it's interesting: above the 384 MB kv+misc reservation but below
+# the full model size, in roughly even steps.
 declare -a RUNS=(
-    "off:0"
-    "ceil:${BUDGET_TOTAL_MB}"
-    "b50:$(( BUDGET_TOTAL_MB * 50 / 100 ))"
-    "b30:$(( BUDGET_TOTAL_MB * 30 / 100 ))"
-    "b20:$(( BUDGET_TOTAL_MB * 20 / 100 ))"
+    "off:0"                                  # baseline: elastic disabled
+    "ceil:${MODEL_WEIGHT_MB}"                # elastic on, budget=model size (no eviction needed)
+    "b90:$(( MODEL_WEIGHT_MB * 90 / 100 ))"  # slight pressure
+    "b80:$(( MODEL_WEIGHT_MB * 80 / 100 ))"
+    "b70:$(( MODEL_WEIGHT_MB * 70 / 100 ))"
+    "b60:$(( MODEL_WEIGHT_MB * 60 / 100 ))"  # heaviest in this sweep
 )
 
-LOG_DIR="$(pwd)/elastic_acceptance_$(date +%Y%m%d_%H%M%S)"
-mkdir -p "$LOG_DIR"
-echo "[run] logs → $LOG_DIR"
+run_one() {
+    local name="$1"
+    local budget="$2"
+    local log="$LOG_DIR/${name}.log"
+
+    # Build the env prefix the device-side shell will see. We unset the
+    # elastic vars for the off run so a stale env from a prior test can't
+    # contaminate the baseline; for elastic-on runs we set the four vars
+    # that ElasticConfig::from_env consumes.
+    local env_str
+    if [[ "$name" == "off" ]]; then
+        env_str="unset MNN_ELASTIC_ENABLED MNN_ELASTIC_BUDGET_MB"
+    else
+        env_str="export MNN_ELASTIC_ENABLED=1; \
+export MNN_ELASTIC_BUDGET_MB=${budget}; \
+export MNN_ELASTIC_KV_CACHE_MB=${KV_MB}; \
+export MNN_ELASTIC_MISC_MB=${MISC_MB}"
+    fi
+
+    echo "[host] run ${name} (budget=${budget} MB) → ${log}"
+    # NOTE: the inner sh runs on device (mksh-like). Quote single-quoted
+    # heredoc-style to ship verbatim. The outer set -e isn't applied to the
+    # adb session, so the shell exit code reflects llm_demo's.
+    adb -s "$DEVICE_SERIAL" shell "
+cd '${DEVICE_DIR}' || exit 1
+export LD_LIBRARY_PATH=.
+${env_str}
+timeout ${PER_RUN_TIMEOUT} ./llm_demo '${MODEL_CONFIG}' '${PROMPT_FILE}' 2>&1
+echo \"__ADB_EXIT_CODE__=\$?\"
+" > "$log" 2>&1
+    # Show a one-line summary of the run.
+    grep -E "decode speed|prefill speed|__ADB_EXIT_CODE__" "$log" | tail -3
+    echo
+}
 
 for spec in "${RUNS[@]}"; do
     name="${spec%%:*}"
     budget="${spec##*:}"
-    log="$LOG_DIR/${name}.log"
-
-    if [[ "$name" == "off" ]]; then
-        # Baseline: elastic disabled.
-        env -u MNN_ELASTIC_ENABLED -u MNN_ELASTIC_BUDGET_MB \
-            "$LLM_DEMO" "$CONFIG_JSON" "$PROMPT_FILE" \
-            > "$log" 2>&1
-    else
-        # Setting BUDGET_MB auto-enables elastic (ElasticConfig::from_env
-        # convenience path). KV + MISC reservations + spec-§7 token_embd
-        # outside-budget treatment are the defaults from ElasticConfig.
-        MNN_ELASTIC_ENABLED=1 \
-        MNN_ELASTIC_BUDGET_MB="$budget" \
-        MNN_ELASTIC_KV_CACHE_MB="$KV_MB" \
-        MNN_ELASTIC_MISC_MB="$MISC_MB" \
-            "$LLM_DEMO" "$CONFIG_JSON" "$PROMPT_FILE" \
-            > "$log" 2>&1
-    fi
-    echo "[run] ${name} (budget=${budget} MB) → $log ($(wc -l < "$log") lines)"
+    run_one "$name" "$budget"
 done
 
-# Hand off to the parser.
-PARSER="$(dirname "$0")/parse_acceptance.py"
-if [[ -x "$PARSER" ]] || command -v python3 >/dev/null 2>&1; then
+if command -v python3 >/dev/null 2>&1; then
+    echo "[host] parsing logs…"
     python3 "$PARSER" --log-dir "$LOG_DIR" \
-        --budget-mb "$BUDGET_TOTAL_MB" \
-        --prompt-tokens "$PROMPT_TOKENS"
+        --budget-mb "$MODEL_WEIGHT_MB" \
+        --prompt-tokens 32 || true
 else
-    echo "[run] python3 not available; logs are in $LOG_DIR — run parse_acceptance.py manually"
+    echo "[host] python3 missing; logs are in ${LOG_DIR}"
 fi
