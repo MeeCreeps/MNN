@@ -196,6 +196,20 @@ public:
         if (mllm) return mllm_config_.value("memory", "low");
         return config_.value("memory", "low");
     }
+
+    bool dynamic_memory_enabled() const {
+        if (!config_.contains("dynamic_memory")) {
+            return false;
+        }
+        return config_["dynamic_memory"].value("enable", false);
+    }
+
+    std::string dynamic_memory_opencl_mode() const {
+        if (!config_.contains("dynamic_memory")) {
+            return "buffer";
+        }
+        return config_["dynamic_memory"].value("opencl_memory_mode", std::string("buffer"));
+    }
     // backend config end >
 
     // talker config start

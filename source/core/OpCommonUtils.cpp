@@ -8,6 +8,7 @@
 
 #include "OpCommonUtils.hpp"
 #include "core/Execution.hpp"
+#include "core/DynamicMemoryRuntime.hpp"
 #include "MNN_generated.h"
 #include "Macro.h"
 
@@ -662,8 +663,158 @@ static bool _RebuildExternalOp(FileLoader* external, const MNN::Op* origin, flat
     builder.Finish(builder_.Finish());
     return true;
 }
-Execution* OpCommonUtils::createExecutionWithExternal(Backend* backend, const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
-                                              const MNN::Op* op, FileLoader* externalFile, std::shared_ptr<BufferStorage>& tmpstore) {
+
+static bool _GetExternalChunkInfo(const MNN::Op* op, FileLoader* externalFile, DynamicMemoryChunkInfo* info) {
+    if (op == nullptr || info == nullptr) {
+        return false;
+    }
+    const flatbuffers::Vector<int64_t>* external = nullptr;
+    switch (op->main_type()) {
+        case OpParameter_Convolution2D:
+            external = op->main_as_Convolution2D()->external();
+            break;
+        case OpParameter_Scale:
+            external = op->main_as_Scale()->external();
+            break;
+        case OpParameter_LayerNorm:
+            external = op->main_as_LayerNorm()->external();
+            break;
+        default:
+            break;
+    }
+    if (external == nullptr || external->size() < 2) {
+        return false;
+    }
+    info->opName = op->name() == nullptr ? "" : op->name()->str();
+    if (op->externalPath() != nullptr) {
+        info->externalFile = op->externalPath()->str();
+    } else if (externalFile != nullptr) {
+        info->externalFile = externalFile->path();
+    }
+    info->externalOffset = external->data()[0];
+    info->externalSize = 0;
+    for (int i = 1; i < external->size(); ++i) {
+        if (external->data()[i] > 0) {
+            info->externalSize += static_cast<size_t>(external->data()[i]);
+        }
+    }
+    info->deviceSize = info->externalSize;
+    return !info->externalFile.empty() && info->externalSize > 0;
+}
+
+static Execution* _CreateExecutionWithExternalRaw(Backend* backend, const std::vector<Tensor*>& inputs,
+                                                  const std::vector<Tensor*>& outputs, const MNN::Op* op,
+                                                  FileLoader* externalFile, std::shared_ptr<BufferStorage>& tmpstore,
+                                                  bool wrapDynamic);
+
+class DynamicExternalExecution : public Execution, public DynamicMemoryChunkHandle {
+public:
+    DynamicExternalExecution(Backend* backend, const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs,
+                             const MNN::Op* op, const std::string& externalFile, Execution* execution,
+                             const DynamicMemoryChunkInfo& info, DynamicMemoryRuntime* runtime)
+        : Execution(backend), mOp(op), mExternalFile(externalFile), mExecution(execution), mRuntime(runtime),
+          mDeviceBytes(info.deviceSize) {
+        mLastInputs = inputs;
+        mLastOutputs = outputs;
+        if (mRuntime != nullptr) {
+            mId = mRuntime->registerChunk(info, this);
+        }
+    }
+
+    ~DynamicExternalExecution() override {
+        if (mRuntime != nullptr && mId != 0) {
+            mRuntime->unregisterChunk(mId);
+        }
+    }
+
+    uint64_t id() const override {
+        return mId;
+    }
+
+    size_t deviceBytes() const override {
+        return mDeviceBytes;
+    }
+
+    bool resident() const override {
+        return mExecution.get() != nullptr;
+    }
+
+    bool load() override {
+        if (resident()) {
+            return true;
+        }
+        if (mExternalFile.empty() || mLastInputs.empty() || mLastOutputs.empty()) {
+            return false;
+        }
+        FileLoader loader(mExternalFile.c_str());
+        std::shared_ptr<BufferStorage> tmpstore;
+        auto execution = _CreateExecutionWithExternalRaw(backend(), mLastInputs, mLastOutputs, mOp, &loader, tmpstore, false);
+        if (execution == nullptr) {
+            return false;
+        }
+        mExecution.reset(execution);
+        mTmpStore = tmpstore;
+        mNeedResize = true;
+        return true;
+    }
+
+    void evict() override {
+        mExecution.reset();
+        mTmpStore.reset();
+        mNeedResize = true;
+    }
+
+    ErrorCode onResize(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        mLastInputs = inputs;
+        mLastOutputs = outputs;
+        if (!ensureResident()) {
+            return OUT_OF_MEMORY;
+        }
+        auto code = mExecution->onResize(inputs, outputs);
+        mNeedResize = (code != NO_ERROR);
+        return code;
+    }
+
+    ErrorCode onExecute(const std::vector<Tensor*>& inputs, const std::vector<Tensor*>& outputs) override {
+        mLastInputs = inputs;
+        mLastOutputs = outputs;
+        if (!ensureResident()) {
+            return OUT_OF_MEMORY;
+        }
+        if (mNeedResize) {
+            auto code = mExecution->onResize(inputs, outputs);
+            if (code != NO_ERROR) {
+                return code;
+            }
+            mNeedResize = false;
+        }
+        return mExecution->onExecute(inputs, outputs);
+    }
+
+private:
+    bool ensureResident() {
+        if (mRuntime != nullptr) {
+            return mRuntime->beforeUse(this);
+        }
+        return load();
+    }
+
+    const MNN::Op* mOp = nullptr;
+    std::string mExternalFile;
+    std::unique_ptr<Execution> mExecution;
+    std::shared_ptr<BufferStorage> mTmpStore;
+    DynamicMemoryRuntime* mRuntime = nullptr;
+    std::vector<Tensor*> mLastInputs;
+    std::vector<Tensor*> mLastOutputs;
+    uint64_t mId = 0;
+    size_t mDeviceBytes = 0;
+    bool mNeedResize = false;
+};
+
+static Execution* _CreateExecutionWithExternalRaw(Backend* backend, const std::vector<Tensor*>& inputs,
+                                                  const std::vector<Tensor*>& outputs, const MNN::Op* op,
+                                                  FileLoader* externalFile, std::shared_ptr<BufferStorage>& tmpstore,
+                                                  bool wrapDynamic) {
 #ifdef MNN_SKIPBUILD_GEOMETRY
     return backend->onCreate(inputs, outputs, op);
 #else
@@ -710,7 +861,7 @@ Execution* OpCommonUtils::createExecutionWithExternal(Backend* backend, const st
         execution->onClone(backend, op, &copyExe);
         if (nullptr != copyExe) {
             delete execution;
-            return copyExe;
+            execution = copyExe;
         } else {
 #ifdef DEBUG
             MNN_ERROR("Clone error for convolution/deconvolution, will Increase memory\n");
@@ -719,8 +870,24 @@ Execution* OpCommonUtils::createExecutionWithExternal(Backend* backend, const st
             tmpstore->storage = builder.ReleaseRaw(tmpstore->allocated_size, tmpstore->offset);
         }
     }
+    const bool enableDynamicExternalExecutionWrapper = false;
+    if (enableDynamicExternalExecutionWrapper && wrapDynamic && backend != nullptr && backend->getRuntime() != nullptr &&
+        backend->getRuntime()->hint().dynamicMemoryRuntime != nullptr) {
+        DynamicMemoryChunkInfo info;
+        if (_GetExternalChunkInfo(op, externalFile, &info)) {
+            return new DynamicExternalExecution(backend, inputs, outputs, op, info.externalFile, execution, info,
+                                                backend->getRuntime()->hint().dynamicMemoryRuntime);
+        }
+    }
     return execution;
 #endif
+}
+
+Execution* OpCommonUtils::createExecutionWithExternal(Backend* backend, const std::vector<Tensor*>& inputs,
+                                                      const std::vector<Tensor*>& outputs, const MNN::Op* op,
+                                                      FileLoader* externalFile,
+                                                      std::shared_ptr<BufferStorage>& tmpstore) {
+    return _CreateExecutionWithExternalRaw(backend, inputs, outputs, op, externalFile, tmpstore, true);
 }
 
 void OpCommonUtils::loadExternalDatas(FileLoader* fileloader, std::vector<char*> addrs,  const int64_t* external) {

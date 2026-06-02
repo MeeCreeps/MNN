@@ -13,6 +13,7 @@
 #include "ConvSubgroupBufExecution.hpp"
 #include "core/ConvolutionCommon.hpp"
 #include "core/Backend.hpp"
+#include "core/FileLoader.hpp"
 #include "RasterBufExecution.hpp"
 #include "ConvBufLowMemoryExecution.hpp"
 
@@ -162,6 +163,224 @@ void ConvBufExecution::_generateFilterConvertRegion(Tensor* virtualFilter, Tenso
     }
 }
 
+bool ConvBufExecution::_uploadStaticFilter(const float* filterDataPtr) {
+    if (filterDataPtr == nullptr) {
+        return false;
+    }
+    if (mResource->mConv1x1Opt) {
+        int elementSize = ROUND_UP(mResource->mOutputChannel, mResource->mAlignN) *
+                          ROUND_UP(mResource->mInputChannel, mResource->mAlignK);
+        if (mResource->mFilter == nullptr) {
+            mResource->mFilter.reset(Tensor::createDevice<float>({elementSize}));
+        }
+        if (!mOpenCLBackend->onAcquireBuffer(mResource->mFilter.get(), Backend::STATIC)) {
+            return false;
+        }
+        int bufferSize = elementSize;
+        if (mOpenCLBackend->getPrecision() != BackendConfig::Precision_High) {
+            bufferSize *= sizeof(half_float::half);
+        } else {
+            bufferSize *= sizeof(float);
+        }
+        cl::Buffer& filterBuffer = openCLBuffer(mResource->mFilter.get());
+        cl_int error;
+        auto ptrCL = mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
+            filterBuffer, true, CL_MAP_WRITE, 0, bufferSize, nullptr, nullptr, &error);
+        if (ptrCL == nullptr || error != CL_SUCCESS) {
+            MNN_ERROR("Map error filterPtrCL == nullptr \n");
+            return false;
+        }
+        memset(ptrCL, 0, bufferSize);
+        if (mOpenCLBackend->getPrecision() != BackendConfig::Precision_High) {
+            for (int o = 0; o < mResource->mOutputChannel; o++) {
+                for (int i = 0; i < mResource->mInputChannel; i++) {
+                    ((half_float::half*)ptrCL)[i * ROUND_UP(mResource->mOutputChannel, mResource->mAlignN) + o] =
+                        (half_float::half)(filterDataPtr[o * mResource->mInputChannel + i]);
+                }
+            }
+        } else {
+            for (int o = 0; o < mResource->mOutputChannel; o++) {
+                for (int i = 0; i < mResource->mInputChannel; i++) {
+                    ((float*)ptrCL)[i * ROUND_UP(mResource->mOutputChannel, mResource->mAlignN) + o] =
+                        filterDataPtr[o * mResource->mInputChannel + i];
+                }
+            }
+        }
+        mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(filterBuffer, ptrCL);
+        mResource->mDynamicDeviceBytes = bufferSize;
+        mResource->mDynamicFilterResident = true;
+        return true;
+    }
+
+    std::vector<int> filterImageShape{ROUND_UP(mResource->mInputChannel, 4),
+                                      (UP_DIV(mResource->mOutputChannel, 4) * mResource->mKernelWidth *
+                                       mResource->mKernelHeight)};
+    int elementSize = filterImageShape[1] * 4 * filterImageShape[0];
+    if (mResource->mFilter == nullptr) {
+        mResource->mFilter.reset(Tensor::createDevice<float>({elementSize}));
+    }
+    if (!mOpenCLBackend->onAcquireBuffer(mResource->mFilter.get(), Backend::STATIC)) {
+        return false;
+    }
+    std::shared_ptr<Tensor> filterBuffer(Tensor::createDevice<float>(
+        {mResource->mOutputChannel, ROUND_UP(mResource->mInputChannel, 4), mResource->mKernelWidth,
+         mResource->mKernelHeight}));
+
+    int bufferSize = filterBuffer->elementSize() * sizeof(float);
+    cl::Buffer filterBufferCL(mOpenCLBackend->getOpenCLRuntime()->context(), CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR,
+                              bufferSize);
+    filterBuffer->buffer().device = (uint64_t)(&filterBufferCL);
+
+    cl_int res;
+    auto ptrCL = mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueMapBuffer(
+        filterBufferCL, true, CL_MAP_WRITE, 0, bufferSize, nullptr, nullptr, &res);
+    if (ptrCL == nullptr || res != CL_SUCCESS) {
+        MNN_ERROR("Map error ptrCL == nullptr \n");
+        return false;
+    }
+    ::memset(ptrCL, 0, bufferSize);
+    const int copySize = mResource->mKernelWidth * mResource->mKernelHeight * sizeof(float);
+    for (int oc = 0; oc < mResource->mOutputChannel; oc++) {
+        for (int ic = 0; ic < mResource->mInputChannel; ic++) {
+            ::memcpy((float*)ptrCL +
+                         (oc * ROUND_UP(mResource->mInputChannel, 4) + ic) * mResource->mKernelWidth *
+                             mResource->mKernelHeight,
+                     filterDataPtr + (oc * mResource->mInputChannel + ic) * mResource->mKernelWidth *
+                                         mResource->mKernelHeight,
+                     copySize);
+        }
+    }
+    mOpenCLBackend->getOpenCLRuntime()->commandQueue().enqueueUnmapMemObject(filterBufferCL, ptrCL);
+
+    MNN::OpenCL::BufferConvertor bufferConvertor{mOpenCLBackend->getOpenCLRuntime()};
+    bool needTrans = true;
+    bufferConvertor.convertToNC4HW4Buffer(filterBuffer.get(), MNN::OpenCL::CONV2D_FILTER, mResource->mFilter.get(),
+                                          mOpenCLBackend->getPrecision(), needTrans);
+    mResource->mDynamicDeviceBytes = mResource->mFilter->elementSize() *
+                                     (mOpenCLBackend->getPrecision() != BackendConfig::Precision_High
+                                          ? sizeof(half_float::half)
+                                          : sizeof(float));
+    mResource->mDynamicFilterResident = true;
+    return true;
+}
+
+bool ConvBufExecution::_reloadStaticFilter() {
+    if (mResource->mDynamicConv == nullptr || mResource->mDynamicExternalFile.empty()) {
+        return false;
+    }
+    auto quan = mResource->mDynamicConv->quanParameter.get();
+    if (quan == nullptr || mResource->mDynamicConv->external.size() < 2) {
+        return false;
+    }
+    FileLoader external(mResource->mDynamicExternalFile.c_str());
+    external.offset(mResource->mDynamicConv->external[0]);
+    const size_t weightBytes = static_cast<size_t>(mResource->mDynamicConv->external[1]);
+    if (weightBytes == 0) {
+        return false;
+    }
+    std::vector<float> weight;
+    if (quan->type == 8) {
+        weight.resize(weightBytes / sizeof(float));
+        external.read(reinterpret_cast<char*>(weight.data()), weightBytes);
+    } else if (quan->type == 3) {
+        std::vector<half_float::half> halfWeight(weightBytes / sizeof(half_float::half));
+        external.read(reinterpret_cast<char*>(halfWeight.data()), weightBytes);
+        weight.resize(halfWeight.size());
+        for (int i = 0; i < static_cast<int>(halfWeight.size()); ++i) {
+            weight[i] = static_cast<float>(halfWeight[i]);
+        }
+    } else {
+        MNN_ERROR("[DynamicMemory] unsupported dynamic conv weight quan type=%d\n", quan->type);
+        return false;
+    }
+    return _uploadStaticFilter(weight.data());
+}
+
+bool ConvBufExecution::_registerDynamicWeight(const MNN::Op* op) {
+    if (op == nullptr || mResource->mFilter == nullptr || mResource->mDynamicChunkId != 0) {
+        return false;
+    }
+    auto runtime = backend()->getRuntime();
+    if (runtime == nullptr || runtime->hint().dynamicMemoryRuntime == nullptr ||
+        runtime->hint().useCachedMmap > 1) {
+        return false;
+    }
+    if (mResource->mDynamicConv == nullptr || mResource->mDynamicExternalFile.empty()) {
+        return false;
+    }
+    DynamicMemoryChunkInfo info;
+    info.opName = mResource->mDynamicOpName;
+    info.externalFile = mResource->mDynamicExternalFile;
+    if (mResource->mDynamicConv->external.size() > 0) {
+        info.externalOffset = mResource->mDynamicConv->external[0];
+    }
+    if (mResource->mDynamicConv->external.size() > 1) {
+        info.externalSize = static_cast<size_t>(mResource->mDynamicConv->external[1]);
+    }
+    if (mResource->mDynamicDeviceBytes == 0 && mResource->mFilter != nullptr) {
+        mResource->mDynamicDeviceBytes =
+            mResource->mFilter->elementSize() * (mOpenCLBackend->getPrecision() != BackendConfig::Precision_High
+                                                     ? sizeof(half_float::half)
+                                                     : sizeof(float));
+    }
+    info.deviceSize = mResource->mDynamicDeviceBytes;
+    if (info.deviceSize == 0 || info.externalFile.empty()) {
+        return false;
+    }
+    mResource->mDynamicRuntime = runtime->hint().dynamicMemoryRuntime;
+    mResource->mDynamicChunkId = mResource->mDynamicRuntime->registerChunk(info, this);
+    mOwnDynamicRegistration = mResource->mDynamicChunkId != 0;
+    return mOwnDynamicRegistration;
+}
+
+bool ConvBufExecution::_ensureDynamicWeight(const std::vector<Tensor*>& inputs,
+                                            const std::vector<Tensor*>& outputs) {
+    if (mResource->mDynamicRuntime == nullptr || mResource->mDynamicChunkId == 0) {
+        return true;
+    }
+    if (!mResource->mDynamicRuntime->beforeUse(this)) {
+        return false;
+    }
+    if (mResource->mDynamicNeedResize) {
+        mResource->mDynamicNeedResize = false;
+        return onResize(inputs, outputs) == NO_ERROR;
+    }
+    return true;
+}
+
+uint64_t ConvBufExecution::id() const {
+    return mResource->mDynamicChunkId;
+}
+
+size_t ConvBufExecution::deviceBytes() const {
+    return mResource->mDynamicDeviceBytes;
+}
+
+bool ConvBufExecution::resident() const {
+    return mResource->mDynamicFilterResident && mResource->mFilter != nullptr;
+}
+
+bool ConvBufExecution::load() {
+    if (resident()) {
+        return true;
+    }
+    if (!_reloadStaticFilter()) {
+        return false;
+    }
+    mResource->mDynamicNeedResize = true;
+    return true;
+}
+
+void ConvBufExecution::evict() {
+    if (!resident() || mResource->mFilter == nullptr) {
+        return;
+    }
+    backend()->onReleaseBuffer(mResource->mFilter.get(), Backend::STATIC);
+    mResource->mFilter->buffer().device = 0;
+    mResource->mDynamicFilterResident = false;
+    mResource->mDynamicNeedResize = true;
+}
+
 ConvBufExecution::ConvBufExecution(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs, const MNN::Op *op, Backend *backend, bool isExtra)
     : ConvBufCommonExecution(op, backend, isExtra), CommonExecution(backend, op) {
     if (!mConvComValid) {
@@ -182,6 +401,11 @@ ConvBufExecution::ConvBufExecution(const std::vector<Tensor *> &inputs, const st
     const auto *conv2dCommonParams = conv2dParams->common();
     mResource->mConv2dParams                  = conv2dParams;
     mResource->mConv2dCommonParams            = conv2dCommonParams;
+    if (op->externalPath() != nullptr && conv2dParams->external() != nullptr) {
+        mResource->mDynamicConv.reset(conv2dParams->UnPack());
+        mResource->mDynamicExternalFile = op->externalPath()->str();
+        mResource->mDynamicOpName = op->name() == nullptr ? "" : op->name()->str();
+    }
     mResource->mStrides                       = {conv2dCommonParams->strideY(), conv2dCommonParams->strideX()};
     mResource->mDilations                     = {conv2dCommonParams->dilateY(), conv2dCommonParams->dilateX()};
     auto padding = ConvolutionCommon::convolutionPad(inputs[0], outputs[0], mResource->mConv2dCommonParams);
@@ -318,13 +542,25 @@ ConvBufExecution::ConvBufExecution(const std::vector<Tensor *> &inputs, const st
         mResource->mBuildOptions.emplace("-DPRELU");
     }
 
+    if (inputs.size() == 1 && mResource->mDynamicConv != nullptr && mResource->mFilter != nullptr) {
+        mResource->mDynamicDeviceBytes =
+            mResource->mFilter->elementSize() * (mOpenCLBackend->getPrecision() != BackendConfig::Precision_High
+                                                     ? sizeof(half_float::half)
+                                                     : sizeof(float));
+        mResource->mDynamicFilterResident = true;
+    }
+
 #ifdef LOG_VERBOSE
     MNN_PRINT("end ConvExecution init !\n");
 #endif
 }
 
 ConvBufExecution::~ConvBufExecution() {
-    // Do nothing
+    if (mOwnDynamicRegistration && mResource->mDynamicRuntime != nullptr && mResource->mDynamicChunkId != 0) {
+        mResource->mDynamicRuntime->unregisterChunk(mResource->mDynamicChunkId);
+        mResource->mDynamicChunkId = 0;
+        mResource->mDynamicRuntime = nullptr;
+    }
 }
 
 ConvBufExecution::ConvBufExecution(std::shared_ptr<ConvBufResource> resource, const MNN::Op* op, Backend *backend)
@@ -334,6 +570,7 @@ ConvBufExecution::ConvBufExecution(std::shared_ptr<ConvBufResource> resource, co
     const auto *conv2dCommonParams = conv2dParams->common();
     mResource->mConv2dParams       = conv2dParams;
     mResource->mConv2dCommonParams  = conv2dCommonParams;
+    _registerDynamicWeight(op);
 }
 
 bool ConvBufExecution::onClone(Backend* bn, const Op* op, Execution** dst) {
@@ -354,6 +591,11 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor *> &inputs, const 
     mKernel.resize(1);
     auto input  = inputs[0];
     auto output = outputs[0];
+    if (inputs.size() == 1 && mResource->mDynamicRuntime != nullptr && mResource->mDynamicChunkId != 0) {
+        if (!mResource->mDynamicRuntime->beforeUse(this)) {
+            return OUT_OF_MEMORY;
+        }
+    }
     if (inputs.size() > 1) {
         // Multi Input, need pretreat
         _generateFilterConvertRegion(mResource->mFilter.get(), inputs[1]);
@@ -779,6 +1021,7 @@ ErrorCode ConvBufExecution::onResize(const std::vector<Tensor *> &inputs, const 
         mGlobalWorkSize[1] = ROUND_UP(mGlobalWorkSize[1], std::max((uint32_t)1, mLocalWorkSize[1]));
     }
     mOpenCLBackend->endRecord(mRecording);
+    mResource->mDynamicNeedResize = false;
 #ifdef LOG_VERBOSE
     MNN_PRINT("end ConvExecution onResize !\n");
 #endif
@@ -789,6 +1032,9 @@ ErrorCode ConvBufExecution::onExecute(const std::vector<Tensor *> &inputs, const
 #ifdef LOG_VERBOSE
     MNN_PRINT("Start ConvExecution onExecute !\n");
 #endif
+    if (inputs.size() == 1 && !_ensureDynamicWeight(inputs, outputs)) {
+        return OUT_OF_MEMORY;
+    }
     if (inputs.size() > 1) {
         mResource->mRasterExe->onExecute({}, {mResource->mFilter.get()});
         if (inputs.size() > 2) {
