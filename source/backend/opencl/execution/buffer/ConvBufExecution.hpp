@@ -13,7 +13,6 @@
 
 #include "backend/opencl/execution/image/CommonExecution.hpp"
 #include "backend/opencl/execution/buffer/StrassenMatmulOpenCLComputor.hpp"
-#include "core/DynamicMemoryRuntime.hpp"
 
 namespace MNN {
 namespace OpenCL {
@@ -53,14 +52,6 @@ struct ConvBufResource {
     int mNumQuantBit = 0;
     int mAlignK = 1;
     int mAlignN = 1;
-    DynamicMemoryRuntime* mDynamicRuntime = nullptr;
-    uint64_t mDynamicChunkId = 0;
-    size_t mDynamicDeviceBytes = 0;
-    bool mDynamicFilterResident = true;
-    bool mDynamicNeedResize = false;
-    std::shared_ptr<Convolution2DT> mDynamicConv;
-    std::string mDynamicExternalFile;
-    std::string mDynamicOpName;
 };
 
 class ConvBufCommonExecution {
@@ -76,7 +67,7 @@ protected:
     bool mConvComValid = true;
 };
 
-class ConvBufExecution : public ConvBufCommonExecution, public CommonExecution, public DynamicMemoryChunkHandle {
+class ConvBufExecution : public ConvBufCommonExecution, public CommonExecution {
 public:
     ConvBufExecution(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs, const MNN::Op *op, Backend *backend, bool isExtra = false);
     ConvBufExecution(std::shared_ptr<ConvBufResource> resource, const MNN::Op* op, Backend* backend);
@@ -85,18 +76,9 @@ public:
     virtual ErrorCode onResize(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
     virtual ErrorCode onExecute(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs) override;
     virtual bool onClone(Backend* bn, const Op* op, Execution** dst) override;
-    virtual uint64_t id() const override;
-    virtual size_t deviceBytes() const override;
-    virtual bool resident() const override;
-    virtual bool load() override;
-    virtual void evict() override;
 
 private:
     void _generateFilterConvertRegion(Tensor *virtualFilter, Tensor *originBuffer) const;
-    bool _registerDynamicWeight(const MNN::Op* op);
-    bool _ensureDynamicWeight(const std::vector<Tensor *> &inputs, const std::vector<Tensor *> &outputs);
-    bool _reloadStaticFilter();
-    bool _uploadStaticFilter(const float* filterDataPtr);
 
     std::vector<int> mPaddings{0, 0};
     std::vector<uint32_t> mGlobalWorkSize{1, 1, 1};
@@ -111,7 +93,6 @@ private:
     std::vector<uint32_t> mPostGlobalWorkSize{1, 1, 1};
     std::vector<uint32_t> mPostLocalWorkSize{1, 1, 1, 1};
     const float* mFilterDataPtr = nullptr;
-    bool mOwnDynamicRegistration = false;
     
 private:
     int mAlignM = 1;

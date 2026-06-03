@@ -6,8 +6,6 @@ class LlmTokenizer(PreTrainedTokenizer):
     def __init__(self, tokenizer_path, model_type, **kwargs):
         try:
             self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True, use_fast=False)
-            if not hasattr(self.tokenizer, 'eos_token_id'):
-                raise RuntimeError('slow tokenizer is unavailable')
         except:
             self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True, use_fast=True)
         self.tokenizer_path = tokenizer_path

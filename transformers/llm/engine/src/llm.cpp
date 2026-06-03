@@ -24,7 +24,6 @@
 #include "sampler.hpp"
 #include "omni.hpp"
 #include "speculative_decoding/generate.hpp"
-#include "dynamic_memory/DynamicMemoryManager.hpp"
 #include "core/MNNFileUtils.h"
 
 // 0: no debug, 1: test op time, 2: print tensor info, 3: print tensor in output
@@ -170,10 +169,8 @@ void Llm::initRuntime() {
     config.type      = backend_type_convert(mConfig->backend_type());
     config.numThread = mConfig->thread_num();
     if(config.type == 3){
-        // OpenCL uses bit 64 for buffer mode. Image mode leaves this bit unset.
-        if (mConfig->dynamic_memory_opencl_mode() != "image") {
-            config.numThread |= 64;
-        }
+        // opencl need set numThread = 64(buffer mode)
+        config.numThread |= 64;
     }
     if (mConfig->power() == "high") {
         cpuBackendConfig.power = BackendConfig::Power_High;
@@ -265,11 +262,6 @@ bool Llm::load() {
     MNN::Express::ExecutorScope s(mExecutor);
     Timer _t;
     initRuntime();
-    mDynamicMemoryManager.reset(new DynamicMemoryManager);
-    if (!mDynamicMemoryManager->init(*mConfig, weight_path, mMeta)) {
-        return false;
-    }
-    mRuntimeManager->setHintPtr(Interpreter::DYNAMIC_MEMORY_RUNTIME, mDynamicMemoryManager.get());
     // init module status
     // 1. load vocab
     mTokenizer.reset(Tokenizer::createTokenizer(tokenizer_path));
@@ -498,8 +490,6 @@ std::vector<Express::VARP> Llm::forwardRaw(Express::VARP hiddenState, Express::V
     
     Express::VARP logitsIndex;
     bool inDecode = mContext->gen_seq_len > 0;
-    auto seqLenForDynamicMemory = hiddenState->getInfo()->dim[mSeqLenIndex];
-    onDynamicMemoryCheckpoint(inDecode ? "decode" : "prefill", seqLenForDynamicMemory);
     bool isAllLogists = mConfig->all_logits() ? true : (inDecode ? mInSpec : false);
     auto seqLen = hiddenState->getInfo()->dim[mSeqLenIndex];
     int seqLenKey = inDecode ? hiddenState->getInfo()->dim[mSeqLenIndex] : mPrefillKey;
@@ -793,9 +783,6 @@ void Llm::generate_init(std::ostream* os, const char* end_with) {
     if(mContext->status != LlmStatus::NOT_LOADED) {
         mContext->status = LlmStatus::RUNNING;
     }
-    if (mDynamicMemoryManager) {
-        mDynamicMemoryManager->resetRun();
-    }
 }
 
 size_t Llm::getCurrentHistory() const {
@@ -845,12 +832,6 @@ void Llm::generate(int max_token) {
     }
     mGenerateParam->max_new_tokens = max_token;
     mGenerationStrategy->generate(*mGenerateParam);
-}
-
-void Llm::onDynamicMemoryCheckpoint(const char* phase, int seqLen) {
-    if (mDynamicMemoryManager) {
-        mDynamicMemoryManager->checkpoint(phase, seqLen, mContext->all_seq_len, mContext->gen_seq_len);
-    }
 }
 
 std::vector<int> Llm::generate(const std::vector<int>& input_ids, int max_tokens) {

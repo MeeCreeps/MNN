@@ -15,7 +15,6 @@
 #include "geometry/GeometryComputerUtils.hpp"
 #include <MNN/expr/ExecutorScope.hpp>
 #include "core/Backend.hpp"
-#include "core/DynamicMemoryRuntime.hpp"
 #include "RuntimeAttr.hpp"
 #include <stack>
 #define DEFAULT_BACKUP_RUNTIME_KEY MNN_FORWARD_CPU
@@ -250,15 +249,6 @@ void Executor::RuntimeManager::setExternalPath(std::string path, int type) {
 void Executor::RuntimeManager::setHintPtr(Interpreter::HintMode mode, void* value) {
     if (mode == Interpreter::KVCACHE_INFO) {
         mInside->mMeta = value;
-        return;
-    }
-    if (mode == Interpreter::DYNAMIC_MEMORY_RUNTIME) {
-        mInside->mContent->modes.runtimeHint.dynamicMemoryRuntime = reinterpret_cast<DynamicMemoryRuntime*>(value);
-        auto current = ExecutorScope::Current();
-        auto rt = current->getRuntime();
-        for (auto& iter : rt.first) {
-            iter.second->setRuntimeHint(mInside->mContent->modes.runtimeHint);
-        }
     }
 }
 

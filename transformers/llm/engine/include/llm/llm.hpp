@@ -44,7 +44,6 @@ class DiskEmbedding;
 class Sampler;
 class Generation;
 class EagleGeneration;
-class DynamicMemoryManager;
 struct TimePerformance;
 #define CHECK_LLM_RUNNING_RET(ctx, ret)                         \
 {                                                               \
@@ -175,7 +174,6 @@ public:
     bool set_config(const std::string& content);
     void setDebugCallback(MNN::TensorCallBackWithInfo&& before, MNN::TensorCallBackWithInfo&& after);
     Llm* create_lora(const std::string& lora_path);
-    void onDynamicMemoryCheckpoint(const char* phase, int seqLen);
     // tokenier function
     bool is_stop(int token);
     std::string tokenizer_decode(int token);
@@ -207,7 +205,6 @@ protected:
     Express::VARP mPleInput; // PLE embeddings for current input
     Express::VARP mTextEmbedsForPle; // Pure text embeddings for PLE projection
     std::shared_ptr<Sampler> mSampler;
-    std::shared_ptr<DynamicMemoryManager> mDynamicMemoryManager;
     std::shared_ptr<Express::Executor::RuntimeManager> mRuntimeManager, mProcessorRuntimeManager;
     std::shared_ptr<Express::Module> mModule;
     /**

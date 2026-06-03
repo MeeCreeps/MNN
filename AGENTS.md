@@ -54,7 +54,6 @@ MNN supports end-to-end LLM export and inference:
 - **C++**: Google Style variant, see `.clang-format`. 4-space indent, 120-char line width, attached braces. Class names `PascalCase`, functions `camelCase`, member variables `mCamelCase`. RTTI and exceptions disabled (`-fno-rtti -fno-exceptions`). Default standard: C++11.
 - **Python**: Standard Python conventions
 - **Formatting**: `clang-format -i -style=file <file>`
-- **Language**: User-facing explanations, planning notes, reviews, and wiki / documentation written for the user should be in Chinese by default. Code, source files, code comments, identifiers, test names, commit messages, PR titles, and changelog-style summaries must be in English.
 
 ## Build & Test
 
@@ -92,9 +91,7 @@ Example: `[LLM:Feature] Add streaming support`
 
 ## Skills
 
-<!-- For the following tasks, **read the Skill entry file first** and execute step by step. Each step must pass its tests before proceeding.
-
-For any research / experimental feature / prototype / baseline task, **automatically read `skills/research-agent-workflow/SKILL.md` first**, even if the user does not explicitly name the skill. This includes vague requests like "continue the baseline", "implement the next part", "review the design", "clean up agent changes", or "resume the research topic".
+For the following tasks, **read the Skill entry file first** and execute step by step. Each step must pass its tests before proceeding.
 
 **After completing any skill-driven task, run the Retrospective skill** to reflect on mistakes and update the skill with lessons learned.
 
@@ -104,5 +101,4 @@ For any research / experimental feature / prototype / baseline task, **automatic
 | Add new op | `skills/add-new-op/SKILL.md` | Add a new operator |
 | ARM CPU optimization | `skills/arm-cpu-optimize/SKILL.md` | Optimize op performance on ARM CPU |
 | Run tests / CI | `skills/test-ci/SKILL.md` | Run the regression / CI suite (host or on-device), or add / select / retune a test stage |
-| Research agent workflow | `skills/research-agent-workflow/SKILL.md` | Plan / implement / review research features with strict scope, wiki state tracking, branch hygiene, and incremental delivery |
-| Retrospective | `skills/retrospective/SKILL.md` | After any non-trivial task: reflect on mistakes, update relevant skills with lessons learned | -->
+| Retrospective | `skills/retrospective/SKILL.md` | After any non-trivial task: reflect on mistakes, update relevant skills with lessons learned |

@@ -264,10 +264,7 @@ public:
         CPU_SME2_NEON_DIVISION_RATIO = 17,
 
         // Set SME cores, default is 2, if supports sme
-        CPU_SME_CORES = 18,
-
-        // Dynamic memory baseline runtime pointer
-        DYNAMIC_MEMORY_RUNTIME = 19
+        CPU_SME_CORES = 18
     };
 
     enum ExternalPathType {

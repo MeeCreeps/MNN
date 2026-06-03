@@ -34,9 +34,6 @@ struct RuntimeParameters {
     std::vector<int>                 divisionRatioSme2Neon;
     std::vector<int>                 smeCoreNum;
     std::vector<int>                 attentionOption;
-    std::string                      dynamicMemoryTrace;
-    std::string                      dynamicMemoryLog;
-    std::string                      dynamicMemoryOpenclMode;
 };
 
 struct TestParameters {
@@ -60,9 +57,6 @@ struct CommandParameters {
     int                 divisionRatioSme2Neon;
     int                 smeCoreNum;
     int                 attentionOption;
-    std::string         dynamicMemoryTrace;
-    std::string         dynamicMemoryLog;
-    std::string         dynamicMemoryOpenclMode;
 
     int                 nPrompt;
     int                 nGenerate;
@@ -84,10 +78,7 @@ static const RuntimeParameters runtimeParamsDefaults = {
     /* dynamicOption        */ { 0 },
     /* divisionRatioSme2Neon*/ { 41 },
     /* smeCoreNum             */ { 2 },
-    /* attentionOption       */  { 0 },
-    /* dynamicMemoryTrace    */ "",
-    /* dynamicMemoryLog      */ "",
-    /* dynamicMemoryOpenclMode */ "buffer"
+    /* attentionOption       */  { 0 }
 };
 
 
@@ -116,9 +107,6 @@ struct commandParametersInstance {
         mCmdParam.dynamicOption  = cmdParam.dynamicOption;
         mCmdParam.divisionRatioSme2Neon = cmdParam.divisionRatioSme2Neon;
         mCmdParam.attentionOption = cmdParam.attentionOption;
-        mCmdParam.dynamicMemoryTrace = cmdParam.dynamicMemoryTrace;
-        mCmdParam.dynamicMemoryLog = cmdParam.dynamicMemoryLog;
-        mCmdParam.dynamicMemoryOpenclMode = cmdParam.dynamicMemoryOpenclMode;
 
         mCmdParam.nPrompt        = cmdParam.nPrompt;
         mCmdParam.nGenerate      = cmdParam.nGenerate;
@@ -141,9 +129,6 @@ struct commandParametersInstance {
         mCmdParam.memory == other.mCmdParam.memory &&
         mCmdParam.dynamicOption == other.mCmdParam.dynamicOption &&
         mCmdParam.attentionOption == other.mCmdParam.attentionOption &&
-        mCmdParam.dynamicMemoryTrace == other.mCmdParam.dynamicMemoryTrace &&
-        mCmdParam.dynamicMemoryLog == other.mCmdParam.dynamicMemoryLog &&
-        mCmdParam.dynamicMemoryOpenclMode == other.mCmdParam.dynamicMemoryOpenclMode &&
         mCmdParam.smeCoreNum == other.mCmdParam.smeCoreNum &&
         mCmdParam.divisionRatioSme2Neon == other.mCmdParam.divisionRatioSme2Neon;
     }
@@ -708,9 +693,6 @@ static std::vector<commandParametersInstance> get_cmd_params_instances(const Run
                     tmpParam.loadingTime = tp.loadTime;
                     tmpParam.divisionRatioSme2Neon = mratio;
                     tmpParam.smeCoreNum = smeNum;
-                    tmpParam.dynamicMemoryTrace = rp.dynamicMemoryTrace;
-                    tmpParam.dynamicMemoryLog = rp.dynamicMemoryLog;
-                    tmpParam.dynamicMemoryOpenclMode = rp.dynamicMemoryOpenclMode;
                     auto instance = commandParametersInstance(tmpParam);
                     instances.push_back(instance);
                 }
@@ -737,9 +719,6 @@ static std::vector<commandParametersInstance> get_cmd_params_instances(const Run
                 tmpParam.loadingTime = tp.loadTime;
                 tmpParam.divisionRatioSme2Neon = mratio;
                 tmpParam.smeCoreNum = smeNum;
-                tmpParam.dynamicMemoryTrace = rp.dynamicMemoryTrace;
-                tmpParam.dynamicMemoryLog = rp.dynamicMemoryLog;
-                tmpParam.dynamicMemoryOpenclMode = rp.dynamicMemoryOpenclMode;
                 auto instance = commandParametersInstance(tmpParam);
                 instances.push_back(instance);
             }
@@ -761,9 +740,6 @@ static std::vector<commandParametersInstance> get_cmd_params_instances(const Run
                 tmpParam.loadingTime = tp.loadTime;
                 tmpParam.divisionRatioSme2Neon = mratio;
                 tmpParam.smeCoreNum = smeNum;
-                tmpParam.dynamicMemoryTrace = rp.dynamicMemoryTrace;
-                tmpParam.dynamicMemoryLog = rp.dynamicMemoryLog;
-                tmpParam.dynamicMemoryOpenclMode = rp.dynamicMemoryOpenclMode;
                 auto instance = commandParametersInstance(tmpParam);
                 instances.push_back(instance);
             }
@@ -788,9 +764,6 @@ static std::vector<commandParametersInstance> get_cmd_params_instances(const Run
                 tmpParam.loadingTime = tp.loadTime;
                 tmpParam.divisionRatioSme2Neon = mratio;
                 tmpParam.smeCoreNum = smeNum;
-                tmpParam.dynamicMemoryTrace = rp.dynamicMemoryTrace;
-                tmpParam.dynamicMemoryLog = rp.dynamicMemoryLog;
-                tmpParam.dynamicMemoryOpenclMode = rp.dynamicMemoryOpenclMode;
                 auto instance = commandParametersInstance(tmpParam);
                 instances.push_back(instance);
             }
@@ -846,9 +819,6 @@ static void printUsage(int /* argc */, char ** argv) {
     printf("  -qatten, --quant-attention <0|1>          (default: 0) | Note: if 1, quantize attention's key value to int8; default 0\n");
     printf("  -j, --json <filename>                     (default: llm_bench.json) | Note: if set, output result to a JSON file\n");
     printf("  --profile                                 Enable operator-level profiling to print detailed timing statistics\n");
-    printf("  --dynamic-memory-trace <filename>         Enable dynamic memory baseline with a t_sec/t_ms,budget_mb CSV trace\n");
-    printf("  --dynamic-memory-log <filename>           Write dynamic memory baseline checkpoints to CSV\n");
-    printf("  --dynamic-memory-opencl-mode <buffer|image> (default: buffer)\n");
 }
 
 
@@ -859,9 +829,6 @@ static bool parseCmdParams(int argc, char ** argv, RuntimeParameters & runtimePa
     const char        splitDelim   = ',';
 
     runtimeParams.useMmap = runtimeParamsDefaults.useMmap;
-    runtimeParams.dynamicMemoryTrace = runtimeParamsDefaults.dynamicMemoryTrace;
-    runtimeParams.dynamicMemoryLog = runtimeParamsDefaults.dynamicMemoryLog;
-    runtimeParams.dynamicMemoryOpenclMode = runtimeParamsDefaults.dynamicMemoryOpenclMode;
     testParams.kvCache = testParamsDefaults.kvCache;
     testParams.loadTime = testParamsDefaults.loadTime;
 
@@ -1029,24 +996,6 @@ static bool parseCmdParams(int argc, char ** argv, RuntimeParameters & runtimePa
              }
         } else if (arg == "--profile") {
             enableProfile = true;
-        } else if (arg == "--dynamic-memory-trace") {
-            if (++i >= argc) {
-                invalidParam = true;
-                break;
-            }
-            runtimeParams.dynamicMemoryTrace = argv[i];
-        } else if (arg == "--dynamic-memory-log") {
-            if (++i >= argc) {
-                invalidParam = true;
-                break;
-            }
-            runtimeParams.dynamicMemoryLog = argv[i];
-        } else if (arg == "--dynamic-memory-opencl-mode") {
-            if (++i >= argc) {
-                invalidParam = true;
-                break;
-            }
-            runtimeParams.dynamicMemoryOpenclMode = argv[i];
         }
         else {
             invalidParam = true;
@@ -1109,10 +1058,7 @@ static bool parseCmdParams(int argc, char ** argv, RuntimeParameters & runtimePa
 }
 
 
-static Llm* buildLLM(const std::string& config_path, int backend, int memory, int precision, int threads, int power,
-                     int dynamic_option, bool use_mmap, int divisionRatioSme2Neon, int smeCoreNum, int promptLen,
-                     int attention_mode, const std::string& dynamicMemoryTrace, const std::string& dynamicMemoryLog,
-                     const std::string& dynamicMemoryOpenclMode) {
+static Llm* buildLLM(const std::string& config_path, int backend, int memory, int precision, int threads, int power, int dynamic_option, bool use_mmap, int divisionRatioSme2Neon, int smeCoreNum, int promptLen, int attention_mode) {
     auto llmPtr = Llm::createLLM(config_path);
     llmPtr->set_config(R"({
         "async":false
@@ -1181,27 +1127,6 @@ static Llm* buildLLM(const std::string& config_path, int backend, int memory, in
         MNN_ERROR("cpu_sme_core_num for LLM config set error\n");
         return nullptr;
     }
-    if (!dynamicMemoryTrace.empty()) {
-        std::string dynamicMemoryConfig = "{\"dynamic_memory\":{\"enable\":true,\"trace_csv\":\"" + dynamicMemoryTrace +
-                                          "\",\"policy\":\"mru\",\"opencl_memory_mode\":\"" +
-                                          dynamicMemoryOpenclMode + "\"";
-        if (!dynamicMemoryLog.empty()) {
-            dynamicMemoryConfig += ",\"log_csv\":\"" + dynamicMemoryLog + "\"";
-        }
-        dynamicMemoryConfig += "}}";
-        setSuccess &= llmPtr->set_config(dynamicMemoryConfig);
-        if (!setSuccess) {
-            MNN_ERROR("dynamic_memory for LLM config set error\n");
-            return nullptr;
-        }
-    } else if (!dynamicMemoryOpenclMode.empty() && dynamicMemoryOpenclMode != "buffer") {
-        setSuccess &= llmPtr->set_config("{\"dynamic_memory\":{\"enable\":false,\"opencl_memory_mode\":\"" +
-                                         dynamicMemoryOpenclMode + "\"}}");
-        if (!setSuccess) {
-            MNN_ERROR("dynamic_memory opencl mode for LLM config set error\n");
-            return nullptr;
-        }
-    }
     return llmPtr;
 }
 
@@ -1264,13 +1189,7 @@ int main(int argc, char ** argv) {
         auto executor = MNN::Express::Executor::newExecutor(forwardType, backendConfig, 1);
         MNN::Express::ExecutorScope scope(executor);
 
-        auto llmPtr = buildLLM(instance.mCmdParam.model, instance.mCmdParam.backend, instance.mCmdParam.memory,
-                               instance.mCmdParam.precision, instance.mCmdParam.threads, instance.mCmdParam.power,
-                               instance.mCmdParam.dynamicOption, instance.mCmdParam.useMmap,
-                               instance.mCmdParam.divisionRatioSme2Neon, instance.mCmdParam.smeCoreNum,
-                               instance.mCmdParam.nPrompt, instance.mCmdParam.attentionOption,
-                               instance.mCmdParam.dynamicMemoryTrace, instance.mCmdParam.dynamicMemoryLog,
-                               instance.mCmdParam.dynamicMemoryOpenclMode);
+        auto llmPtr = buildLLM(instance.mCmdParam.model, instance.mCmdParam.backend, instance.mCmdParam.memory, instance.mCmdParam.precision, instance.mCmdParam.threads, instance.mCmdParam.power, instance.mCmdParam.dynamicOption, instance.mCmdParam.useMmap, instance.mCmdParam.divisionRatioSme2Neon, instance.mCmdParam.smeCoreNum, instance.mCmdParam.nPrompt, instance.mCmdParam.attentionOption);
         std::unique_ptr<Llm> llm(llmPtr);
         if (enableProfile) {
             llm->set_config(R"({"enable_debug":true})");

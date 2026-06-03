@@ -22,7 +22,6 @@ namespace MNN {
 
 struct Op;
 class Execution;
-class DynamicMemoryRuntime;
 
 class Runtime;
 class Backend;
@@ -85,7 +84,6 @@ struct RuntimeHint {
     int divisionRatio = 41;
 
     int smeCores = 2; // Number of SME cores of the backend, default is 2, if supports sme
-    DynamicMemoryRuntime* dynamicMemoryRuntime = nullptr;
 };
 /** abstract backend */
 class Backend : public NonCopyable {
