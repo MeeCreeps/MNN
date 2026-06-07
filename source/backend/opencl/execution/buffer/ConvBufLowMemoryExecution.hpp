@@ -47,6 +47,25 @@ private:
     std::shared_ptr<StrassenMatrixComputor> mStrassenComputor;
     cl_mem mInputImage1d = nullptr;
     cl_mem mGemmInputImage1d = nullptr;
+
+#ifdef MNN_USE_ELASTIC
+    // Spec §5 Hook B requires that, after a reload, the kernel sees the
+    // FRESH cl::Buffer (the old one was freed/pooled). MNN normally captures
+    // the buffer reference inside the cl::Kernel object once via setArg at
+    // onResize-time, then dispatches many times — works because nothing
+    // changes the buffer. With elastic, eviction frees the cl::Buffer; the
+    // kernel's captured cl_mem becomes dangling. Fix: record every
+    // (kernel*, arg_index) pair we bound mKernelBuffer to in onResize, then
+    // re-setArg per onExecute after ensure_and_touch potentially swaps in
+    // a fresh buffer. mDequantScaleOffsetBuffer is not elastic-managed in
+    // phase 1 (small, always-resident) so we don't track it here.
+    // Hold shared_ptr (not raw) because KernelWrap's destructor recycles
+    // the cl::Kernel into a pool, leaving the raw KernelWrap address
+    // dangling. The shared_ptr keeps KernelWrap alive until we explicitly
+    // clear bindings at the next onResize.
+    struct ElasticKBufBinding { std::shared_ptr<KernelWrap> kw; int arg_index; };
+    std::vector<ElasticKBufBinding> mElasticKBufBindings;
+#endif
 };
 
 } // namespace OpenCL

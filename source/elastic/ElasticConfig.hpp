@@ -26,11 +26,25 @@ struct ElasticConfig {
     bool        pool_enabled          = true;
     std::size_t pool_cap_mb           = 0;       // 0 ⇒ auto = max unpinned
     int         prefetch_lookahead    = 32;
+    // Eviction victim-selection policy: "mru" (default, correct for the cyclic
+    // LLM layer scan) or "lru" (kept only for on-device A/B comparison).
+    std::string evict_policy          = "mru";
+    // Optional path to a time→budget CSV (t_sec|t_ms,budget_mb). When set and
+    // parseable, the budget varies with wall-clock elapsed time instead of
+    // staying fixed at budget_mb (see source/elastic/MemoryTrace.hpp). Empty
+    // ⇒ static budget (default, unchanged behaviour).
+    std::string trace_csv             = "";
 
-    // Compute the per-block budget. token_embd_bytes is added back when
-    // embed_outside_budget=true (spec §7) — the embedding is then physically
-    // resident on top of the budget rather than charged against it.
+    // Compute the per-block budget from the static budget_mb. token_embd_bytes
+    // is added back when embed_outside_budget=true (spec §7) — the embedding is
+    // then physically resident on top of the budget rather than charged
+    // against it.
     std::size_t target_bytes(std::size_t token_embd_bytes = 0) const;
+
+    // Same computation but against an explicit budget (MB) rather than the
+    // static budget_mb — used when a MemoryTrace supplies a time-varying budget.
+    std::size_t target_bytes_for_budget(std::size_t budget_mb_override,
+                                        std::size_t token_embd_bytes = 0) const;
 
     // Layer environment-variable overrides on top of `base`. Recognised vars:
     //   MNN_ELASTIC_ENABLED              0|1|true|false
@@ -42,6 +56,8 @@ struct ElasticConfig {
     //   MNN_ELASTIC_POOL_ENABLED         0|1
     //   MNN_ELASTIC_POOL_CAP_MB          uint
     //   MNN_ELASTIC_PREFETCH_LOOKAHEAD   int
+    //   MNN_ELASTIC_EVICT_POLICY         mru|lru
+    //   MNN_ELASTIC_TRACE_CSV            path to time→budget CSV
     // Missing env vars leave the corresponding field at its base value.
     // Two overloads: C++11 forbids using ElasticConfig() as a default arg
     // inside the same class (the class definition isn't complete yet).

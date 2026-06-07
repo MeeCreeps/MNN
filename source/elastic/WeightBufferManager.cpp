@@ -80,7 +80,8 @@ const BlockInfo& WeightBufferManager::block(BlockIdx idx) const {
 
 std::vector<BlockIdx>
 WeightBufferManager::evict_to_byte_budget(std::size_t target_bytes,
-                                          BlockIdx exclude_idx) const {
+                                          BlockIdx exclude_idx,
+                                          EvictPolicy policy) const {
     std::vector<BlockIdx> victims;
     if (mResidentBytes <= target_bytes) return victims;
     const std::size_t to_free = mResidentBytes - target_bytes;
@@ -96,13 +97,23 @@ WeightBufferManager::evict_to_byte_budget(std::size_t target_bytes,
         candidates.push_back(i);
     }
 
-    // MRU-retain: sort ascending by last_use_token (oldest-used evicted first).
-    // Tie-break by idx for determinism — important for the token-consistency
-    // acceptance criterion when two blocks were never touched.
+    // Order candidates by recency according to policy. The tie-break keeps the
+    // result deterministic (important for the token-consistency acceptance
+    // criterion when blocks share a last_use_token, e.g. never-touched ones).
+    //
+    // MRU (default): evict highest last_use_token first — the just-used block's
+    //   next use is furthest in the future under cyclic layer access. Tie-break
+    //   evicts the higher idx first (later in scan order ⇒ furthest next use).
+    // LRU: evict lowest last_use_token first (kept for on-device A/B only).
     std::sort(candidates.begin(), candidates.end(),
               [&](BlockIdx a, BlockIdx b) {
                   const auto& ba = mBlocks[a];
                   const auto& bb = mBlocks[b];
+                  if (policy == EvictPolicy::MRU) {
+                      if (ba.last_use_token != bb.last_use_token)
+                          return ba.last_use_token > bb.last_use_token;
+                      return a > b;
+                  }
                   if (ba.last_use_token != bb.last_use_token)
                       return ba.last_use_token < bb.last_use_token;
                   return a < b;

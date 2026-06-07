@@ -49,11 +49,16 @@ int parse_int(const char* s, int fallback) {
 }  // namespace
 
 std::size_t ElasticConfig::target_bytes(std::size_t token_embd_bytes) const {
+    return target_bytes_for_budget(budget_mb, token_embd_bytes);
+}
+
+std::size_t ElasticConfig::target_bytes_for_budget(std::size_t budget_mb_override,
+                                                   std::size_t token_embd_bytes) const {
     // Saturate at 0 — caller should detect target==0 and refuse to enable
     // elastic (the budget is so small there's no room for any weight).
-    std::size_t budget   = budget_mb        * kMB;
-    std::size_t kv       = kv_cache_mb      * kMB;
-    std::size_t misc     = misc_overhead_mb * kMB;
+    std::size_t budget   = budget_mb_override * kMB;
+    std::size_t kv       = kv_cache_mb        * kMB;
+    std::size_t misc     = misc_overhead_mb   * kMB;
     std::size_t reserved = kv + misc;
     std::size_t base     = (budget > reserved) ? (budget - reserved) : 0;
     if (embed_outside_budget) base += token_embd_bytes;
@@ -85,9 +90,22 @@ ElasticConfig ElasticConfig::from_env(const ElasticConfig& base) {
                                         c.pool_cap_mb);
     c.prefetch_lookahead   = parse_int (std::getenv("MNN_ELASTIC_PREFETCH_LOOKAHEAD"),
                                         c.prefetch_lookahead);
-    // A non-zero budget without enabled=true is treated as "user forgot to
-    // flip enabled": auto-enable. Convenience for the env-only path.
-    if (!c.enabled && c.budget_mb > 0 && std::getenv("MNN_ELASTIC_BUDGET_MB")) {
+    if (const char* s = std::getenv("MNN_ELASTIC_EVICT_POLICY")) {
+        std::string v(s);
+        std::transform(v.begin(), v.end(), v.begin(),
+                       [](unsigned char ch) { return std::tolower(ch); });
+        if (v == "mru" || v == "lru") c.evict_policy = v;
+    }
+    if (const char* s = std::getenv("MNN_ELASTIC_TRACE_CSV")) {
+        c.trace_csv = std::string(s);
+    }
+    // A non-zero budget (or a trace path) without enabled=true is treated as
+    // "user forgot to flip enabled": auto-enable. Convenience for the env-only
+    // path. A trace supplies its own budget, so it enables even when budget_mb
+    // is 0.
+    if (!c.enabled &&
+        ((c.budget_mb > 0 && std::getenv("MNN_ELASTIC_BUDGET_MB")) ||
+         !c.trace_csv.empty())) {
         c.enabled = true;
     }
     return c;

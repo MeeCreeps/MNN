@@ -287,7 +287,11 @@ void ConvBufLowMemoryExecution::set1x1WeightLowMemory() {
         // dominates. Env lookup is one syscall per Execution, not per op.
         {
             auto __ecfg = MNN::Elastic::ElasticConfig::from_env();
-            if (__ecfg.enabled && __ecfg.budget_mb > 0) {
+            // Force buffer path whenever elastic will activate — either a
+            // static budget or a trace CSV (trace supplies its own budget so
+            // budget_mb may be 0). Must match getElasticContext's gate.
+            if (__ecfg.enabled &&
+                (__ecfg.budget_mb > 0 || !__ecfg.trace_csv.empty())) {
                 mResource->mUseImage = false;
             }
         }
@@ -346,20 +350,63 @@ void ConvBufLowMemoryExecution::set1x1WeightLowMemory() {
             // Geometry the recipe needs to re-dispatch the convert kernel.
             // Captured by value so the lambda is self-contained and survives
             // onClone-driven destruction of the original Execution.
-            std::shared_ptr<ConvBufResource> rcap = mResource;
+            //
+            // NOTE: capture the resource as a WEAK ref, not shared. The recipe
+            // is stored in the elastic context (mRecipes), which the
+            // OpenCLRuntime owns and resets inside ~OpenCLRuntime. A strong ref
+            // here would extend ConvBufResource's lifetime to that point, so
+            // its destructor would run against a half-torn-down OpenCL runtime
+            // (queues/context going away) and segfault. A live Execution (the
+            // original or its onClone) always holds the strong ref during
+            // operation, so lock() succeeds whenever a reload is actually
+            // needed; it only expires at teardown, when no reload happens.
+            std::weak_ptr<ConvBufResource> rcap_weak = mResource;
             MNN::OpenCLRuntime* rt_cap            = runtime;
+            Backend* backend_cap                  = this->backend();
+            // Deep-copy the Op flatbuffer so the recipe owns a self-contained,
+            // externalPath-bearing Op for reload. The original mOp may be freed
+            // or rebuilt (dropping externalPath) after onClone destroys the
+            // registering Execution — which made the reload's
+            // ConvolutionCommon::load(..., nullptr) take the wrong branch and
+            // dereference a null weight buffer (SIGSEGV on first eviction
+            // cycle). A conv Op is metadata-only (weights live in the external
+            // file), so this copy is tiny and reproduces the exact state that
+            // made the initial load succeed.
+            std::shared_ptr<flatbuffers::FlatBufferBuilder> op_fbb(
+                new flatbuffers::FlatBufferBuilder);
+            {
+                std::unique_ptr<MNN::OpT> opT(mOp->UnPack());
+                op_fbb->Finish(MNN::Op::Pack(*op_fbb, opT.get()));
+            }
+            {
+                const MNN::Op* op_chk =
+                    flatbuffers::GetRoot<MNN::Op>(op_fbb->GetBufferPointer());
+                MNN_PRINT("[elastic-reload] registered recipe: op=%s externalPath=%s\n",
+                          name.c_str(),
+                          op_chk->externalPath() ? op_chk->externalPath()->c_str()
+                                                 : "(null)");
+            }
             const int precision_cap               = mOpenCLBackend->getPrecision();
             const int num_quant_bit               = mResource->mNumQuantBit;
             const int in_ch                       = mResource->mInputChannel;
             const int out_ch                      = mResource->mOutputChannel;
 
-            auto recipe = [rcap, rt_cap, precision_cap, num_quant_bit,
-                           in_ch, out_ch, host_bytes, kbuf_bytes](
-                const void* host_ptr,
+            auto recipe = [rcap_weak, rt_cap, backend_cap, op_fbb, precision_cap,
+                           num_quant_bit, in_ch, out_ch, host_bytes, kbuf_bytes](
+                const void* /*host_ptr_unused*/,
                 std::size_t /*logical_bytes*/,
                 const std::function<void*(std::size_t)>& alloc_sub)
                 -> MNN::Elastic::ElasticBufferHandle {
                 MNN::Elastic::ElasticBufferHandle out;
+                // Self-contained Op copy (carries externalPath); see Hook A.
+                const MNN::Op* op_cap =
+                    flatbuffers::GetRoot<MNN::Op>(op_fbb->GetBufferPointer());
+
+                // Resolve the resource. Null only at teardown (Execution gone),
+                // when no reload is actually needed — bail out with an empty
+                // handle rather than touching a dead resource.
+                std::shared_ptr<ConvBufResource> rcap = rcap_weak.lock();
+                if (rcap == nullptr) return out;
 
                 // (1) Acquire fresh device-side kernel buffer (pool first).
                 cl::Buffer* kbuf = static_cast<cl::Buffer*>(alloc_sub(kbuf_bytes));
@@ -369,8 +416,16 @@ void ConvBufLowMemoryExecution::set1x1WeightLowMemory() {
                 rcap->mKernelBuffer = std::shared_ptr<cl::Buffer>(
                     kbuf, [](cl::Buffer*) {});
 
-                // (2) Temp host-mapped buffer for raw weight bytes. Not pooled
-                //     (single use, freed at scope exit). cpy_size from setup.
+                // (2) Re-load raw weight bytes via ConvolutionCommon::load.
+                //     mFilterDataPtr captured at registration would dangle
+                //     here — when useCachedMmap<=1, the original quanCommon
+                //     went out of scope at end of set1x1WeightLowMemory and
+                //     freed its weight buffer. Each reload calls ::load
+                //     fresh; under cachedMmap mode this is a host-RAM read
+                //     of the mmap'd region (fast).
+                auto qc = ConvolutionCommon::load(op_cap, backend_cap, false, true, nullptr);
+                if (qc == nullptr || qc->weight.get() == nullptr) return out;
+                const void* fresh_host = qc->weight.get();
                 cl_int res = CL_SUCCESS;
                 cl::Buffer tmp(rt_cap->context(),
                                CL_MEM_READ_WRITE | CL_MEM_ALLOC_HOST_PTR,
@@ -379,7 +434,7 @@ void ConvBufLowMemoryExecution::set1x1WeightLowMemory() {
                     tmp, CL_TRUE, CL_MAP_WRITE, 0, host_bytes,
                     nullptr, nullptr, &res);
                 if (mp == nullptr || res != CL_SUCCESS) return out;
-                std::memcpy(mp, host_ptr, host_bytes);
+                std::memcpy(mp, fresh_host, host_bytes);
                 rt_cap->commandQueue().enqueueUnmapMemObject(tmp, mp);
 
                 // (3) Re-dispatch the SOA convert kernel. Same logic as
@@ -748,6 +803,9 @@ void ConvBufLowMemoryExecution::useFPWeightGemmLowMemory(Tensor * input, Tensor 
         if(mResource->mUseImage){
             ret |= unit.kernel->get().setArg(idx++, *mResource->mKernelImage.get());
         }else{
+#ifdef MNN_USE_ELASTIC
+            if (mResource->mElasticIdx >= 0) mElasticKBufBindings.push_back({unit.kernel, (int)idx});
+#endif
             ret |= unit.kernel->get().setArg(idx++, *mResource->mKernelBuffer.get());
         }
         ret |= unit.kernel->get().setArg(idx++, *mResource->mDequantScaleOffsetBuffer.get());
@@ -936,6 +994,9 @@ void ConvBufLowMemoryExecution::tuneGemvLowMemory(Tensor * input, Tensor * outpu
             if(mResource->mUseImage){
                 ret |= kernel->get().setArg(idx++, *mResource->mKernelImage.get());
             }else{
+#ifdef MNN_USE_ELASTIC
+                if (mResource->mElasticIdx >= 0) mElasticKBufBindings.push_back({kernel, (int)idx});
+#endif
                 ret |= kernel->get().setArg(idx++, *mResource->mKernelBuffer.get());
             }
             ret |= kernel->get().setArg(idx++, *mResource->mDequantScaleOffsetBuffer.get());
@@ -976,6 +1037,9 @@ void ConvBufLowMemoryExecution::tuneGemvLowMemory(Tensor * input, Tensor * outpu
     if(mResource->mUseImage){
         ret |= unit.kernel->get().setArg(idx++, *mResource->mKernelImage.get());
     }else{
+#ifdef MNN_USE_ELASTIC
+        if (mResource->mElasticIdx >= 0) mElasticKBufBindings.push_back({unit.kernel, (int)idx});
+#endif
         ret |= unit.kernel->get().setArg(idx++, *mResource->mKernelBuffer.get());
     }
     ret |= unit.kernel->get().setArg(idx++, *mResource->mDequantScaleOffsetBuffer.get());
@@ -1103,6 +1167,9 @@ void ConvBufLowMemoryExecution::tuneGemmLowMemory(Tensor * input, Tensor * outpu
                     if(mResource->mUseImage){
                         ret |= kernel->get().setArg(idx++, *mResource->mKernelImage.get());
                     }else{
+#ifdef MNN_USE_ELASTIC
+                        if (mResource->mElasticIdx >= 0) mElasticKBufBindings.push_back({kernel, (int)idx});
+#endif
                         ret |= kernel->get().setArg(idx++, *mResource->mKernelBuffer.get());
                     }
                     ret |= kernel->get().setArg(idx++, *mResource->mDequantScaleOffsetBuffer.get());
@@ -1138,6 +1205,9 @@ void ConvBufLowMemoryExecution::tuneGemmLowMemory(Tensor * input, Tensor * outpu
             if(mResource->mUseImage){
                 ret |= unit.kernel->get().setArg(idx++, *mResource->mKernelImage.get());
             }else{
+#ifdef MNN_USE_ELASTIC
+                if (mResource->mElasticIdx >= 0) mElasticKBufBindings.push_back({unit.kernel, (int)idx});
+#endif
                 ret |= unit.kernel->get().setArg(idx++, *mResource->mKernelBuffer.get());
             }
             ret |= unit.kernel->get().setArg(idx++, *mResource->mDequantScaleOffsetBuffer.get());
@@ -1224,6 +1294,9 @@ void ConvBufLowMemoryExecution::tuneGemmLowMemory(Tensor * input, Tensor * outpu
     if(mResource->mUseImage){
         ret |= unit.kernel->get().setArg(idx++, *mResource->mKernelImage.get());
     }else{
+#ifdef MNN_USE_ELASTIC
+        if (mResource->mElasticIdx >= 0) mElasticKBufBindings.push_back({unit.kernel, (int)idx});
+#endif
         ret |= unit.kernel->get().setArg(idx++, *mResource->mKernelBuffer.get());
     }
     ret |= unit.kernel->get().setArg(idx++, *mResource->mDequantScaleOffsetBuffer.get());
@@ -1325,6 +1398,12 @@ ErrorCode ConvBufLowMemoryExecution::onResize(const std::vector<Tensor *> &input
     auto runTime = mOpenCLBackend->getOpenCLRuntime();
     mOpenCLBackend->startRecord(mRecording);
     mUnits.resize(1);
+#ifdef MNN_USE_ELASTIC
+    // mUnits is about to be rebuilt by the tune methods; the kernel pointers
+    // we recorded earlier become invalid. Clear and let the tune methods
+    // re-record. Idempotent if no kbuf bindings get recorded (image path).
+    mElasticKBufBindings.clear();
+#endif
     auto input  = inputs[0];
     auto output = outputs[0];
     auto padding = ConvolutionCommon::convolutionPad(input, output, mResource->mConv2dCommonParams);
@@ -1466,6 +1545,18 @@ ErrorCode ConvBufLowMemoryExecution::onExecute(const std::vector<Tensor *> &inpu
     if (mResource->mElasticIdx >= 0) {
         if (auto* ectx = runtime->getElasticContext()) {
             ectx->ensure_and_touch(mResource->mElasticIdx);
+            // After ensure_and_touch, mResource->mKernelBuffer may point to
+            // a brand-new cl::Buffer (if reload fired). MNN bound the
+            // PREVIOUS cl::Buffer into the kernel object at onResize-time
+            // via setArg; dispatching now would use a dangling cl_mem.
+            // Re-bind every recorded (kernel, arg_index) site to the
+            // current buffer. Cheap (one setArg per recorded site, ~µs).
+            cl::Buffer* kbuf = mResource->mKernelBuffer.get();
+            if (kbuf != nullptr) {
+                for (auto& b : mElasticKBufBindings) {
+                    b.kw->get().setArg(b.arg_index, *kbuf);
+                }
+            }
         }
     }
 #endif

@@ -1116,13 +1116,19 @@ MNN::OpenCL::OpenCLElasticContext* OpenCLRuntime::getElasticContext() {
     if (!mElasticContextInitTried) {
         mElasticContextInitTried = true;
         auto cfg = MNN::Elastic::ElasticConfig::from_env();
+        // Activate when enabled AND a budget source exists: either a static
+        // budget_mb, or a trace CSV (which supplies its own time-varying
+        // budget, so budget_mb may legitimately be 0).
+        const bool willConstruct =
+            cfg.enabled && (cfg.budget_mb > 0 || !cfg.trace_csv.empty());
         std::fprintf(stdout,
             "[elastic-getctx] first-call: env_enabled=%d budget_mb=%zu "
-            "→ will construct=%d\n",
+            "trace=%s → will construct=%d\n",
             static_cast<int>(cfg.enabled), cfg.budget_mb,
-            static_cast<int>(cfg.enabled && cfg.budget_mb > 0));
+            cfg.trace_csv.empty() ? "(none)" : cfg.trace_csv.c_str(),
+            static_cast<int>(willConstruct));
         std::fflush(stdout);
-        if (cfg.enabled && cfg.budget_mb > 0) {
+        if (willConstruct) {
             mElasticContext.reset(new MNN::OpenCL::OpenCLElasticContext(this, cfg));
         }
     }

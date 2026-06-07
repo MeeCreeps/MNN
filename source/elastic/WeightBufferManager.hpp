@@ -3,9 +3,10 @@
 //  MNN — elastic weight management (phase 1, static budget)
 //
 //  Pure logic layer per spec §3. No backend dependency: tracks per-block
-//  metadata, byte accounting, and MRU-retain victim ordering. The backend
-//  wrapper (e.g. OpenCL) is responsible for actual device alloc/release and
-//  calls back into WBM via mark_resident / mark_evicted.
+//  metadata, byte accounting, and victim ordering (MRU by default, LRU
+//  available for A/B comparison). The backend wrapper (e.g. OpenCL) is
+//  responsible for actual device alloc/release and calls back into WBM via
+//  mark_resident / mark_evicted.
 //
 
 #ifndef MNN_ELASTIC_WEIGHT_BUFFER_MANAGER_HPP
@@ -24,13 +25,28 @@ namespace Elastic {
 using BlockIdx = int;
 static constexpr BlockIdx kInvalidBlockIdx = -1;
 
+// Victim-selection policy for evict_to_byte_budget.
+//
+//   MRU — evict the MOST-recently-used block first. This is the correct
+//         default for an LLM: weights are accessed in a cyclic layer scan
+//         (0→1→…→N→0→…). When the working set exceeds the budget, the block
+//         just used has its next use furthest in the future (a full cycle
+//         away), so evicting it is Belady-optimal and keeps a stable resident
+//         prefix. LRU on the same loop is pathological (≈0% hit rate).
+//
+//   LRU — evict the LEAST-recently-used block first. Kept ONLY so the policy
+//         can be A/B-compared on-device against MRU (env MNN_ELASTIC_EVICT_
+//         POLICY=lru). Not recommended for the cyclic LLM access pattern.
+enum class EvictPolicy { MRU, LRU };
+
 struct BlockInfo {
     const void* host_ptr      = nullptr;  // mmap-stable host pointer; never freed by WBM
     void*       backend_handle = nullptr; // opaque device handle; null ⇒ not resident
     std::size_t byte_size      = 0;
     bool        pinned         = false;
-    // MRU-retain ordering key. touch() sets this to the supplied token id;
-    // evict_to_byte_budget picks lowest values first.
+    // Recency ordering key. touch() sets this to the supplied (monotonic) op
+    // counter / token id. evict_to_byte_budget picks the HIGHEST values first
+    // under the default MRU policy (lowest first under LRU).
     std::uint64_t last_use_token = 0;
     std::string suffix;  // optional, used by pin policy matching in Stage 3
 };
@@ -61,13 +77,15 @@ public:
     // Pin / unpin. Pinned blocks are excluded from victim selection.
     void set_pinned(BlockIdx idx, bool pinned);
 
-    // Pick victims (in MRU-retain order — lowest last_use_token first) until
-    // resident_bytes would drop to ≤ target_bytes. Returns the picked indices.
-    // Does NOT mutate residency state; the backend wrapper performs the actual
-    // evict and calls mark_evicted on each returned idx.
+    // Pick victims until resident_bytes would drop to ≤ target_bytes, in the
+    // order dictated by `policy` (default MRU: highest last_use_token first;
+    // LRU: lowest first). Returns the picked indices. Does NOT mutate residency
+    // state; the backend wrapper performs the actual evict and calls
+    // mark_evicted on each returned idx.
     // exclude_idx is typically the block that is about to be reloaded.
     std::vector<BlockIdx> evict_to_byte_budget(std::size_t target_bytes,
-                                               BlockIdx exclude_idx = kInvalidBlockIdx) const;
+                                               BlockIdx exclude_idx = kInvalidBlockIdx,
+                                               EvictPolicy policy = EvictPolicy::MRU) const;
 
     // Inspectors.
     std::size_t  resident_bytes() const { return mResidentBytes; }

@@ -92,7 +92,8 @@ public:
     bool run(int /*precision*/) override {
         // Four 100-byte blocks all resident. Touch them in order so
         // last_use_token: a=10, b=20, c=30, d=40. Target = 200 ⇒ must evict
-        // 200 bytes of victims, starting from the lowest token (a, then b).
+        // 200 bytes of victims. Default policy is MRU: evict the MOST-recently-
+        // used first (highest token), i.e. d then c.
         WeightBufferManager wbm;
         HostStorage host(4);
         auto a = wbm.add_block(host.at(0), 100);
@@ -110,10 +111,10 @@ public:
         MNNTEST_ASSERT(wbm.resident_bytes() == 400);
 
         auto victims = wbm.evict_to_byte_budget(200);
-        // Two blocks, in MRU-retain order: oldest token first.
+        // Two blocks, in MRU order: freshest token first.
         MNNTEST_ASSERT(victims.size() == 2);
-        MNNTEST_ASSERT(victims[0] == a);
-        MNNTEST_ASSERT(victims[1] == b);
+        MNNTEST_ASSERT(victims[0] == d);
+        MNNTEST_ASSERT(victims[1] == c);
 
         // evict_to_byte_budget is non-destructive: state still 400.
         MNNTEST_ASSERT(wbm.resident_bytes() == 400);
@@ -122,17 +123,57 @@ public:
         for (auto v : victims) wbm.mark_evicted(v);
         MNNTEST_ASSERT(wbm.resident_bytes() == 200);
 
-        // Now touch d so it's freshest, then ask budget=0: expect c then d
-        // (ascending tokens after the evictions: c=30, d=41).
-        wbm.touch(d, 41);
+        // Remaining resident: a(10), b(20). Touch a so it's freshest, then ask
+        // budget=0: MRU expects a (now 41) then b (20).
+        wbm.touch(a, 41);
         victims = wbm.evict_to_byte_budget(0);
+        MNNTEST_ASSERT(victims.size() == 2);
+        MNNTEST_ASSERT(victims[0] == a);
+        MNNTEST_ASSERT(victims[1] == b);
+        return true;
+    }
+};
+MNNTestSuiteRegister(WBMMruVictimOrderTest, "elastic/wbm_mru_order");
+
+
+class WBMLruVictimOrderTest : public MNNTestCase {
+public:
+    bool run(int /*precision*/) override {
+        // Same setup as the MRU test, but explicitly request LRU. LRU evicts
+        // the LEAST-recently-used first (lowest token): a then b. Kept so the
+        // env MNN_ELASTIC_EVICT_POLICY=lru path is covered for A/B comparison.
+        using MNN::Elastic::EvictPolicy;
+        WeightBufferManager wbm;
+        HostStorage host(4);
+        auto a = wbm.add_block(host.at(0), 100);
+        auto b = wbm.add_block(host.at(1), 100);
+        auto c = wbm.add_block(host.at(2), 100);
+        auto d = wbm.add_block(host.at(3), 100);
+        wbm.mark_resident(a, fake_handle(0xA));
+        wbm.mark_resident(b, fake_handle(0xB));
+        wbm.mark_resident(c, fake_handle(0xC));
+        wbm.mark_resident(d, fake_handle(0xD));
+        wbm.touch(a, 10);
+        wbm.touch(b, 20);
+        wbm.touch(c, 30);
+        wbm.touch(d, 40);
+
+        auto victims = wbm.evict_to_byte_budget(200, kInvalidBlockIdx, EvictPolicy::LRU);
+        MNNTEST_ASSERT(victims.size() == 2);
+        MNNTEST_ASSERT(victims[0] == a);
+        MNNTEST_ASSERT(victims[1] == b);
+
+        for (auto v : victims) wbm.mark_evicted(v);
+        wbm.touch(d, 41);
+        // Remaining: c(30), d(41). LRU evicts c then d.
+        victims = wbm.evict_to_byte_budget(0, kInvalidBlockIdx, EvictPolicy::LRU);
         MNNTEST_ASSERT(victims.size() == 2);
         MNNTEST_ASSERT(victims[0] == c);
         MNNTEST_ASSERT(victims[1] == d);
         return true;
     }
 };
-MNNTestSuiteRegister(WBMMruVictimOrderTest, "elastic/wbm_mru_order");
+MNNTestSuiteRegister(WBMLruVictimOrderTest, "elastic/wbm_lru_order");
 
 
 class WBMPinAndExcludeTest : public MNNTestCase {
@@ -156,20 +197,20 @@ public:
         MNNTEST_ASSERT(victims.size() == 1);
         MNNTEST_ASSERT(victims[0] == c);
 
-        // target=0 without exclude: a still pinned, b and c eligible in
-        // order (b before c by token).
+        // target=0 without exclude: a still pinned, b and c eligible in MRU
+        // order (c before b — c is fresher).
         victims = wbm.evict_to_byte_budget(0);
         MNNTEST_ASSERT(victims.size() == 2);
-        MNNTEST_ASSERT(victims[0] == b);
-        MNNTEST_ASSERT(victims[1] == c);
+        MNNTEST_ASSERT(victims[0] == c);
+        MNNTEST_ASSERT(victims[1] == b);
 
-        // unpin a → now all three evict-eligible.
+        // unpin a → now all three evict-eligible, MRU order c, b, a.
         wbm.set_pinned(a, false);
         victims = wbm.evict_to_byte_budget(0);
         MNNTEST_ASSERT(victims.size() == 3);
-        MNNTEST_ASSERT(victims[0] == a);
+        MNNTEST_ASSERT(victims[0] == c);
         MNNTEST_ASSERT(victims[1] == b);
-        MNNTEST_ASSERT(victims[2] == c);
+        MNNTEST_ASSERT(victims[2] == a);
         return true;
     }
 };
@@ -223,18 +264,20 @@ public:
         wbm.touch(c, 3);
         wbm.touch(d, 4);
 
-        // Need to free 10 + 500 = 510 ⇒ wait, resident=560, target=200 ⇒ free
-        // 360. Oldest first: a frees 10, then b frees 500. 10+500 ≥ 360 ⇒
-        // stop. Even though a's 10 bytes alone are insufficient, victims = {a, b}.
+        // resident=560, target=200 ⇒ free 360. MRU (freshest first): d frees
+        // 30, c frees 20 (50 so far, < 360), then b frees 500 ⇒ 550 ≥ 360 ⇒
+        // stop. victims = {d, c, b}; a (oldest, 10B) is retained.
         auto v = wbm.evict_to_byte_budget(200);
-        MNNTEST_ASSERT(v.size() == 2);
-        MNNTEST_ASSERT(v[0] == a);
-        MNNTEST_ASSERT(v[1] == b);
+        MNNTEST_ASSERT(v.size() == 3);
+        MNNTEST_ASSERT(v[0] == d);
+        MNNTEST_ASSERT(v[1] == c);
+        MNNTEST_ASSERT(v[2] == b);
 
-        // Need to free 10 only (target=550) ⇒ just a.
+        // Need to free 10 only (target=550) ⇒ just d (freshest), whose 30B
+        // already covers it.
         v = wbm.evict_to_byte_budget(550);
         MNNTEST_ASSERT(v.size() == 1);
-        MNNTEST_ASSERT(v[0] == a);
+        MNNTEST_ASSERT(v[0] == d);
         return true;
     }
 };

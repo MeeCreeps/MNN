@@ -22,6 +22,9 @@
 #   LOG_DIR          host-side dir for per-run logs                ./elastic_acceptance_<timestamp>
 #   PARSER           path to parse_acceptance.py                   ./tools/elastic/parse_acceptance.py
 #   PER_RUN_TIMEOUT  shell timeout per llm_demo call (sec)         900
+#   EVICT_POLICY     eviction policy to sweep: mru | lru | both    mru
+#                    "both" runs the whole sweep once per policy into
+#                    <LOG_DIR>/<policy>/ so MRU vs LRU can be compared.
 #
 
 set -uo pipefail
@@ -35,6 +38,11 @@ KV_MB="${KV_MB:-128}"
 MISC_MB="${MISC_MB:-256}"
 PER_RUN_TIMEOUT="${PER_RUN_TIMEOUT:-900}"
 PARSER="${PARSER:-$(dirname "$0")/parse_acceptance.py}"
+EVICT_POLICY="${EVICT_POLICY:-mru}"
+case "$EVICT_POLICY" in
+    mru|lru|both) ;;
+    *) echo "error: EVICT_POLICY must be mru|lru|both (got '$EVICT_POLICY')" >&2; exit 2 ;;
+esac
 
 # Auto-pick serial when exactly one device is attached.
 if [[ -z "$DEVICE_SERIAL" ]]; then
@@ -70,23 +78,26 @@ declare -a RUNS=(
 run_one() {
     local name="$1"
     local budget="$2"
-    local log="$LOG_DIR/${name}.log"
+    local policy="$3"
+    local out_dir="$4"
+    local log="$out_dir/${name}.log"
 
     # Build the env prefix the device-side shell will see. We unset the
     # elastic vars for the off run so a stale env from a prior test can't
-    # contaminate the baseline; for elastic-on runs we set the four vars
-    # that ElasticConfig::from_env consumes.
+    # contaminate the baseline; for elastic-on runs we set the vars that
+    # ElasticConfig::from_env consumes (including the eviction policy).
     local env_str
     if [[ "$name" == "off" ]]; then
-        env_str="unset MNN_ELASTIC_ENABLED MNN_ELASTIC_BUDGET_MB"
+        env_str="unset MNN_ELASTIC_ENABLED MNN_ELASTIC_BUDGET_MB MNN_ELASTIC_EVICT_POLICY"
     else
         env_str="export MNN_ELASTIC_ENABLED=1; \
 export MNN_ELASTIC_BUDGET_MB=${budget}; \
 export MNN_ELASTIC_KV_CACHE_MB=${KV_MB}; \
-export MNN_ELASTIC_MISC_MB=${MISC_MB}"
+export MNN_ELASTIC_MISC_MB=${MISC_MB}; \
+export MNN_ELASTIC_EVICT_POLICY=${policy}"
     fi
 
-    echo "[host] run ${name} (budget=${budget} MB) → ${log}"
+    echo "[host] run ${name} (budget=${budget} MB, policy=${policy}) → ${log}"
     # NOTE: the inner sh runs on device (mksh-like). Quote single-quoted
     # heredoc-style to ship verbatim. The outer set -e isn't applied to the
     # adb session, so the shell exit code reflects llm_demo's.
@@ -102,17 +113,42 @@ echo \"__ADB_EXIT_CODE__=\$?\"
     echo
 }
 
-for spec in "${RUNS[@]}"; do
-    name="${spec%%:*}"
-    budget="${spec##*:}"
-    run_one "$name" "$budget"
+# Which policies to sweep. "both" runs the full budget sweep once per policy
+# into its own subdir so MRU and LRU can be compared side by side.
+declare -a POLICIES
+if [[ "$EVICT_POLICY" == "both" ]]; then
+    POLICIES=(mru lru)
+else
+    POLICIES=("$EVICT_POLICY")
+fi
+
+for policy in "${POLICIES[@]}"; do
+    if [[ "${#POLICIES[@]}" -gt 1 ]]; then
+        out_dir="$LOG_DIR/$policy"
+        mkdir -p "$out_dir"
+        echo "[host] ===== policy=${policy} → ${out_dir} ====="
+    else
+        out_dir="$LOG_DIR"
+    fi
+    for spec in "${RUNS[@]}"; do
+        name="${spec%%:*}"
+        budget="${spec##*:}"
+        run_one "$name" "$budget" "$policy" "$out_dir"
+    done
+
+    if command -v python3 >/dev/null 2>&1; then
+        echo "[host] parsing logs (policy=${policy})…"
+        python3 "$PARSER" --log-dir "$out_dir" \
+            --budget-mb "$MODEL_WEIGHT_MB" \
+            --prompt-tokens 32 || true
+    else
+        echo "[host] python3 missing; logs are in ${out_dir}"
+    fi
 done
 
-if command -v python3 >/dev/null 2>&1; then
-    echo "[host] parsing logs…"
-    python3 "$PARSER" --log-dir "$LOG_DIR" \
-        --budget-mb "$MODEL_WEIGHT_MB" \
-        --prompt-tokens 32 || true
-else
-    echo "[host] python3 missing; logs are in ${LOG_DIR}"
+if [[ "${#POLICIES[@]}" -gt 1 ]]; then
+    echo
+    echo "[host] A/B comparison done. Compare eval tok/s between:"
+    echo "         ${LOG_DIR}/mru/   (default, expected faster under pressure)"
+    echo "         ${LOG_DIR}/lru/   (worse for cyclic LLM access)"
 fi

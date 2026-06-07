@@ -58,10 +58,35 @@ public:
         MNNTEST_ASSERT(c.pool_enabled);
         MNNTEST_ASSERT(c.pool_cap_mb == 0);
         MNNTEST_ASSERT(c.prefetch_lookahead == 32);
+        MNNTEST_ASSERT(c.evict_policy == "mru");
         return true;
     }
 };
 MNNTestSuiteRegister(ConfigDefaultsTest, "elastic/config_defaults");
+
+
+class ConfigEvictPolicyEnvTest : public MNNTestCase {
+public:
+    bool run(int /*precision*/) override {
+        // Default stays "mru" when unset.
+        {
+            EnvScope p("MNN_ELASTIC_EVICT_POLICY", nullptr);
+            MNNTEST_ASSERT(ElasticConfig::from_env().evict_policy == "mru");
+        }
+        // "lru" (any case) selects LRU.
+        {
+            EnvScope p("MNN_ELASTIC_EVICT_POLICY", "LRU");
+            MNNTEST_ASSERT(ElasticConfig::from_env().evict_policy == "lru");
+        }
+        // Unrecognised value is ignored — keep the base value.
+        {
+            EnvScope p("MNN_ELASTIC_EVICT_POLICY", "bogus");
+            MNNTEST_ASSERT(ElasticConfig::from_env().evict_policy == "mru");
+        }
+        return true;
+    }
+};
+MNNTestSuiteRegister(ConfigEvictPolicyEnvTest, "elastic/config_evict_policy_env");
 
 
 class ConfigTargetBytesTest : public MNNTestCase {
@@ -136,6 +161,48 @@ public:
     }
 };
 MNNTestSuiteRegister(ConfigEnvAutoEnableTest, "elastic/config_env_auto_enable");
+
+
+class ConfigTraceEnvTest : public MNNTestCase {
+public:
+    bool run(int /*precision*/) override {
+        // Default: no trace path.
+        MNNTEST_ASSERT(ElasticConfig{}.trace_csv.empty());
+
+        // Setting the trace path also auto-enables (a trace carries its own
+        // budget, so it works even with budget_mb=0).
+        EnvScope t("MNN_ELASTIC_TRACE_CSV", "/tmp/some_trace.csv");
+        EnvScope e("MNN_ELASTIC_ENABLED",   nullptr);  // unset
+        EnvScope b("MNN_ELASTIC_BUDGET_MB", nullptr);  // unset
+        ElasticConfig cfg = ElasticConfig::from_env();
+        MNNTEST_ASSERT(cfg.trace_csv == "/tmp/some_trace.csv");
+        MNNTEST_ASSERT(cfg.enabled);
+        return true;
+    }
+};
+MNNTestSuiteRegister(ConfigTraceEnvTest, "elastic/config_trace_env");
+
+
+class ConfigTargetBytesForBudgetTest : public MNNTestCase {
+public:
+    bool run(int /*precision*/) override {
+        // target_bytes_for_budget overrides the static budget_mb — this is the
+        // path the MemoryTrace drives.
+        ElasticConfig c;
+        c.budget_mb        = 100;   // small static budget
+        c.kv_cache_mb      = 128;
+        c.misc_overhead_mb = 256;
+        c.embed_outside_budget = false;
+        const std::size_t MB = 1024ull * 1024ull;
+
+        // Static target saturates to 0 (100 < 128+256).
+        MNNTEST_ASSERT(c.target_bytes() == 0);
+        // With a 1000 MB trace budget, target = (1000-128-256) MB.
+        MNNTEST_ASSERT(c.target_bytes_for_budget(1000) == (1000 - 128 - 256) * MB);
+        return true;
+    }
+};
+MNNTestSuiteRegister(ConfigTargetBytesForBudgetTest, "elastic/config_target_for_budget");
 
 
 class ConfigEnvPartialOverrideTest : public MNNTestCase {

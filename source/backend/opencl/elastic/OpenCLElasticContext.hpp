@@ -28,6 +28,7 @@
 #include "elastic/ElasticBackend.hpp"
 #include "elastic/ElasticConfig.hpp"
 #include "elastic/ElasticMetrics.hpp"
+#include "elastic/MemoryTrace.hpp"
 #include "elastic/PinPolicy.hpp"
 #include "elastic/WeightBufferManager.hpp"
 
@@ -139,6 +140,18 @@ private:
     // OpenCL-specific: delete the heap cl::Buffer.
     void  opencl_free (void* buf, std::size_t bytes);
 
+    // Budget (bytes) at a given elapsed time. Uses the MemoryTrace when active,
+    // otherwise the static config budget. token_embd_bytes is folded in per
+    // spec §7. elapsed_us is ignored when no trace is loaded.
+    std::size_t target_for_elapsed(std::uint64_t elapsed_us,
+                                   std::size_t token_embd_bytes) const;
+
+    // When a trace is active: start the clock on first call, recompute
+    // mTargetBytes for the current elapsed time, and — if the budget shrank
+    // below current residency — evict immediately so resident ≤ target holds
+    // at this op boundary (spec §10 #2). No-op when no trace is loaded.
+    void refresh_dynamic_budget(MNN::Elastic::BlockIdx idx);
+
     OpenCLRuntime*                                  mRuntime;
     MNN::Elastic::ElasticConfig                     mConfig;
     MNN::Elastic::PinPolicy                         mPinPolicy;
@@ -161,6 +174,19 @@ private:
     std::uint32_t mMetricsEveryOps = 256;
     bool          mEnabled        = false;
     bool          mFinalized      = false;
+    // Cached from mConfig.evict_policy at construction so the per-op Hook B
+    // path doesn't re-parse the string. Default MRU; "lru" selects LRU for
+    // on-device A/B comparison (env MNN_ELASTIC_EVICT_POLICY=lru).
+    MNN::Elastic::EvictPolicy mEvictPolicy = MNN::Elastic::EvictPolicy::MRU;
+
+    // Optional time-varying budget. mTraceActive is set at construction iff a
+    // trace CSV was configured AND parsed. The clock starts lazily on the first
+    // ensure_and_touch so model-load time isn't counted as elapsed inference
+    // time. mTraceStartUs is a steady-clock microsecond stamp.
+    MNN::Elastic::MemoryTrace mTrace;
+    bool          mTraceActive  = false;
+    bool          mTraceStarted = false;
+    std::uint64_t mTraceStartUs = 0;
 
     // Spec §8 prefetch: most-recent-N access history. Hook B walks this on
     // every call and issues madvise WILLNEED on every still-evicted entry,
